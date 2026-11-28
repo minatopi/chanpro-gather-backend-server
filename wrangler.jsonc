@@ -1,0 +1,9 @@
+{
+  "name": "chanpro-gather-api",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-11-28",
+  "compatibility_flags": ["nodejs_compat"],
+  "keep_vars": true,
+  "workers_dev": true
+  // For AI, add the Hyperdrive binding described in README.md.
+}

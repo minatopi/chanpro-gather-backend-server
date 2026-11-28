@@ -1,0 +1,76 @@
+import secure from './secure.cjs';
+import ai from './ai.cjs';
+
+const routes = new Map([
+  ['/api/secure', { handler: secure, limit: 4 * 1024 ** 2 }],
+  ['/api/ai', { handler: ai, limit: 5 * 1024 ** 2 }]
+]);
+
+async function readBody(request, limit) {
+  if (Number(request.headers.get('content-length')) > limit) return null;
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let size = 0;
+  let body = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return body + decoder.decode();
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        return null;
+      }
+      body += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const route = routes.get(new URL(request.url).pathname);
+    if (!route) return new Response('Not found', { status: 404 });
+
+    const headers = new Headers({
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'no-store'
+    });
+    let output = null;
+    const res = {
+      statusCode: 200,
+      status(code) { this.statusCode = code; return this; },
+      setHeader(name, value) { headers.set(name, value); return this; },
+      end(body = null) { output = body; }
+    };
+    const reject = (error, status) => Response.json({ error }, { status, headers });
+
+    try {
+      const raw = request.method === 'POST' ? await readBody(request, route.limit) : '';
+      if (raw === null) return reject('Request body too large', 413);
+      let body;
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        return reject('Invalid JSON', 400);
+      }
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return reject('Expected a JSON object', 400);
+      }
+      await route.handler({
+        method: request.method,
+        headers: Object.fromEntries(request.headers),
+        body,
+        cf: request.cf,
+        tidb: env.TIDB,
+        waitUntil: promise => ctx.waitUntil(promise)
+      }, res);
+      return new Response(output, { status: res.statusCode, headers });
+    } catch (error) {
+      console.error('Worker request failed', error);
+      return reject('Internal server error', 500);
+    }
+  }
+};
