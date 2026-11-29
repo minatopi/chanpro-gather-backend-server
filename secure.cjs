@@ -347,9 +347,9 @@ case"reply-delete":{
  const { data: reply, error: readError } = await db.from("replies").select("id,user_id,post_id").eq("id", replyId).maybeSingle();
  if (readError) throw readError;
  if (!reply) throw fail("\u8fd4\u4fe1\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093", 404);
- if (!admin && String(reply.user_id) !== String(user.id)) throw fail("\u524a\u9664\u6a29\u9650\u304c\u3042\u308a\u307e\u305b\u3093", 403);
- const query = db.from("replies").delete().eq("id", replyId);
- const { data: deleted, error } = await (admin ? query : query.eq("user_id", user.id)).select("id").maybeSingle();
+ if (String(reply.user_id) !== String(user.id)) throw fail("\u524a\u9664\u6a29\u9650\u304c\u3042\u308a\u307e\u305b\u3093", 403);
+ const query = db.from("replies").delete().eq("id", replyId).eq("user_id", user.id);
+ const { data: deleted, error } = await query.select("id").maybeSingle();
  if (error) throw error;
  if (!deleted) throw fail("\u8fd4\u4fe1\u3092\u524a\u9664\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f", 409);
  return json(res, 200, { ok: true, postId: reply.post_id });

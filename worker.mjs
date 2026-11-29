@@ -64,7 +64,7 @@ export default {
         headers: Object.fromEntries(request.headers),
         body,
         cf: request.cf,
-        tidb: env.TIDB,
+        aiDatabase: env.AI_DB,
         waitUntil: promise => ctx.waitUntil(promise)
       }, res);
       return new Response(output, { status: res.statusCode, headers });

@@ -4,6 +4,10 @@
   "compatibility_date": "2026-11-28",
   "compatibility_flags": ["nodejs_compat"],
   "keep_vars": true,
-  "workers_dev": true
-  // For AI, add the Hyperdrive binding described in README.md.
+  "workers_dev": true,
+  "d1_databases": [{
+    "binding": "AI_DB",
+    "database_name": "chanpro-gather-ai",
+    "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+  }]
 }

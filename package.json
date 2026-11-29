@@ -7,9 +7,7 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.90.0",
-    "@tidbcloud/serverless": "^0.3.0",
-    "mysql2": "^3.15.0"
+    "@supabase/supabase-js": "^2.90.0"
   },
   "devDependencies": {
     "wrangler": "^4.50.0"
