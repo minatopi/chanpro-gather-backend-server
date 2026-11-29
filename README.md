@@ -22,7 +22,7 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 | `TIDB_HOST`、`TIDB_USER`、`TIDB_PASSWORD`、`TIDB_DATABASE` | URL を登録しない場合は TiDB Cloud の HTTPS ドライバー対応ホストと既存の資格情報を指定 |
 | `SESSION_SECRET`、`IP_HASH_SECRET` | Vercel で設定していれば同じ値を使用。未設定時は従来どおりサービスロールキーを使用 |
 | `OPENAI_API_KEY` | AI 機能 |
-| `OPENAI_CHAT_MODEL`、`OPENAI_COMPARE_MODEL`、`OPENAI_IMAGE_MODEL` | Vercel 側でモデルを上書きしている場合に設定 |
+| `OPENAI_CHAT_MODEL`、`OPENAI_ROUTING_MODEL`、`OPENAI_IMAGE_MODEL` | モデルを上書きする場合に設定 |
 | `IMGBB_API_KEY` | 画像アップロード |
 | `AXIOM_TOKEN`、`AXIOM_DATASET`、`POSTHOG_PROJECT_KEY`、`POSTHOG_API_HOST` | 既存のログ・分析連携を継続する場合に設定 |
 | `SUPABASE_ANON_KEY`、`STICKERS_URL`、`IP_RATE_LIMIT`、`IP_RATE_WINDOW_SECONDS`、`IP_BLOCK_SECONDS` | Vercel 側で設定している場合に引き継ぎ |
@@ -31,8 +31,8 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 
 ## 送信のモデレーションと投稿制限
 
-- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。投稿・投稿への返信・チャット・DM を保存する前に、文章と対応形式の添付画像を `omni-moderation-latest` で審査します。投稿、チャット、DM の送信内容は審査のため OpenAI に送られます。審査に失敗した場合も送信を拒否します。
-- 公開前に Supabase の SQL Editor で [投稿制限用 SQL](supabase/post-rate-limit.sql) を適用します。同じアカウントが5秒以内に2件投稿すると、2件目の投稿は受理し、その時点から10分間の追加投稿を拒否します。投稿作成と制限の記録は同じトランザクションで行います。
+- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。投稿・返信・チャット・DM は先に保存・配信し、文章と対応形式の添付画像をバックグラウンドで `omni-moderation-latest` に送ります。該当した内容は削除され、審査完了まで閲覧される場合があります。通信エラーで保留になった審査は Workers が毎分再試行します。
+- 公開前に Supabase の SQL Editor で [初回の投稿制限 SQL](supabase/post-rate-limit.sql) を適用し、続けて [送信後審査・連投制限の更新 SQL](supabase/post-send-moderation.sql) を適用します。同じアカウントから5秒以内に2件目の投稿リクエストが来ると、その投稿を拒否し、その時点から10分間の追加投稿も拒否します。並行リクエストに対応するため、投稿枠の確保は投稿作成 RPC の前に行います。
 - チャットのリアルタイム配信はサーバーが署名し、新しい画面は署名を検証します。Workers と Vercel の両方を使う場合は同じ `SESSION_SECRET` を設定し、フロントエンドとバックエンドを合わせて更新してください。
 
 ## 公開と切り替え

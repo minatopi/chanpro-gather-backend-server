@@ -69,6 +69,12 @@ function postRateLimitError(error) {
   return Object.assign(failure(`連続投稿のため投稿を一時制限しています。あと ${retryAfter} 秒で再投稿できます。`, 429), { retryAfter });
 }
 
+async function reservePost(db, userId) {
+  const { data, error } = await db.rpc('chanpro_reserve_post', { p_user_id: String(userId) });
+  if (error) throw error;
+  if (data > 0) throw postRateLimitError({ code: 'PT429', message: 'CHANPRO_POST_COOLDOWN', details: data });
+}
+
 let chatKeys;
 function getChatKeys() {
   if (chatKeys) return chatKeys;
@@ -87,4 +93,4 @@ function moderatedBroadcast(roomName, message) {
   return { payload, signature: sign(null, Buffer.from(payload), getChatKeys().privateKey).toString('base64') };
 }
 
-module.exports = { moderateSubmission, postRateLimitError, moderatedBroadcast, getChatKeys };
+module.exports = { moderateSubmission, reservePost, moderatedBroadcast, getChatKeys };

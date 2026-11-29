@@ -5,7 +5,7 @@
   "compatibility_flags": ["nodejs_compat"],
   "keep_vars": true,
   "workers_dev": true,
-  "triggers": { "crons": ["*/15 * * * *"] },
+  "triggers": { "crons": ["* * * * *", "*/15 * * * *"] },
   "d1_databases": [{
     "binding": "READ_CACHE",
     "database_name": "chanpro-gather-database",

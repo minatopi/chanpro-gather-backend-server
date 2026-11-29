@@ -1,6 +1,8 @@
 import secure from './secure.cjs';
 import ai from './ai.cjs';
 import aiSettings from './ai-settings.cjs';
+import submissionJobs from './submission-jobs.cjs';
+import { createClient } from '@supabase/supabase-js';
 
 const routes = new Map([
   ['/api/secure', { handler: secure, limit: 4 * 1024 ** 2 }],
@@ -34,6 +36,9 @@ export default {
   scheduled(event, env, ctx) {
     if (event.cron === '* * * * *') {
       ctx.waitUntil(aiSettings.backupPrompts(env.READ_CACHE, env));
+      ctx.waitUntil(submissionJobs.retryJobs(createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+      })));
     } else {
       ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
         .bind(Date.now()).run());

@@ -1,4 +1,5 @@
 'use strict';
+const { routeAiTurn } = require('./ai-routing.cjs');
 
 const crypto = require('node:crypto');
 const { isIP } = require('node:net');
@@ -8,7 +9,6 @@ const { readPrompt, savePrompt } = require('./ai-settings.cjs');
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const OPENAI_CHAT_MODEL = process.env.OPENAI_CHAT_MODEL || 'gpt-6-luna';
-const OPENAI_COMPARE_MODEL = process.env.OPENAI_COMPARE_MODEL || 'gpt-4.1-mini';
 const OPENAI_IMAGE_MODEL = process.env.OPENAI_IMAGE_MODEL || 'gpt-image-2.6-flare';
 const IMGBB_API_KEY = process.env.IMGBB_API_KEY || '';
 const SESSION_SECRET = process.env.SESSION_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || '';
@@ -408,8 +408,7 @@ async function handleChat(db, user, body, ctx) {
   const message = String(body.message || '').trim();
   const imageUrls = inputImageUrls(body);
   const imageUrl = imageUrls[0] || null;
-  const compare = body.compare === true && OPENAI_COMPARE_MODEL !== OPENAI_CHAT_MODEL;
-  await rateLimit(db, ctx.ip, 'chat', compare ? 2 : 1);
+  await rateLimit(db, ctx.ip, 'chat');
   if (!message && !imageUrl) throw Object.assign(new Error('メッセージまたは画像を入力してください'), { status: 400 });
   if (message.length > 12000) throw Object.assign(new Error('メッセージは12,000文字以内にしてください'), { status: 400 });
   ctx.extra = { message_length: message.length, has_image: !!imageUrl, new_conversation: !body.conversationId };
@@ -431,23 +430,7 @@ async function handleChat(db, user, body, ctx) {
     ),
     readPrompt(db.settings, db, user.id)
   ]);
-  const primary = callOpenAIChat(history, user, system, ctx.signal, body.voiceMode === true);
-  let reply;
-  if (compare) {
-    const results = await Promise.allSettled([
-      primary, callOpenAIChat(history, user, system, ctx.signal, false, OPENAI_COMPARE_MODEL)
-    ]);
-    const fulfilled = results.find(result => result.status === 'fulfilled');
-    if (!fulfilled) throw results[0].reason;
-    const models = [OPENAI_CHAT_MODEL, OPENAI_COMPARE_MODEL];
-    reply = {
-      expression: fulfilled.value.expression,
-      answer: results.map((result, index) => '## ' + models[index] + '\n' + (
-        result.status === 'fulfilled' ? result.value.answer : '\u56de\u7b54\u3092\u53d6\u5f97\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f'
-      )).join('\n\n')
-    };
-  } else reply = await primary;
-  const { answer, expression } = reply;
+  const { answer, expression } = await callOpenAIChat(history, user, system, ctx.signal, body.voiceMode === true);
   const { message: saved } = await saveMessage(db, { conversationId, userId: user.id, role: 'assistant', content: answer });
   ctx.extra.answer_length = answer.length;
   return {
@@ -572,7 +555,7 @@ async function handleImage(db, user, body, ctx) {
   const imageUrls = inputImageUrls(body);
   const prompt = cleanText(body.prompt, 3000, '画像の説明');
   ctx.extra = { prompt_length: prompt.length, image_count: imageUrls.length };
-  const label = imageUrls.length ? '\u753b\u50cf\u7de8\u96c6' : '\u753b\u50cf\u751f\u6210';
+  const label = imageUrls.length && body.imageIntent !== 'generate' ? '\u753b\u50cf\u7de8\u96c6' : '\u753b\u50cf\u751f\u6210';
   const { conversation: conversationSummary, message: userMessage } = await saveMessage(db, {
     conversationId: body.conversationId, newTitle: label + ': ' + prompt, userId: user.id,
     role: 'user', content: label + ': ' + prompt, imageUrl: imageUrls[0] || null, imageUrls
@@ -660,7 +643,7 @@ module.exports = async (req, res) => {
     if (req.method !== 'POST') throw Object.assign(new Error('POST only'), { status: 405 });
     const body = typeof req.body === 'string' ? JSON.parse(req.body || '{}') : (req.body || {});
     ctx.action = String(body.action || 'unknown').slice(0, 40);
-    const upstreamBudget = ctx.action === 'image' ? 215000 : 90000;
+    const upstreamBudget = ['image', 'auto'].includes(ctx.action) ? 215000 : 90000;
     ctx.signal = AbortSignal.timeout(Math.max(1, upstreamBudget - (Date.now() - startedAt)));
     if (['chat', 'image', 'upload', 'speech'].includes(ctx.action)) {
       console.info('AI request started', { action: ctx.action, requestId: req.headers['cf-ray'] });
@@ -683,6 +666,20 @@ module.exports = async (req, res) => {
     if (authCheck.status === 'rejected') throw authCheck.reason;
     ctx.user = authCheck.value;
     // 4) 機能ごとの停止(admin / developer は対象外)
+    let intent;
+    if (ctx.action === 'auto') {
+      const prompt = String(body.prompt || body.message || '').trim();
+      if (prompt.length > 12000) throw Object.assign(new Error('Message exceeds 12000 characters'), { status: 400 });
+      const attachments = inputImageUrls(body);
+      intent = await routeAiTurn(prompt, attachments.length > 0, Boolean(body.conversationId), OPENAI_API_KEY, ctx.signal);
+      ctx.action = intent === 'chat' ? 'chat' : 'image';
+      if (intent === 'chat') ctx.signal = AbortSignal.timeout(Math.max(1, 90000 - (Date.now() - startedAt)));
+      body.message = body.prompt = prompt;
+      if (intent === 'generate') {
+        // Attached images can serve as references to a new image.
+        body.imageIntent = 'generate';
+      }
+    }
     const featureKey = FEATURE_OF_ACTION[ctx.action];
     if (featureKey && !['admin', 'developer'].includes(ctx.user.role) && !isOn(settings, `feature_${featureKey}`)) {
       throw Object.assign(new Error(textSetting(settings, `feature_${featureKey}_message`, `現在、「${AI_FEATURES[featureKey].label}」機能を停止しています。しばらくしてからもう一度お試しください`)), { status: 503, code: 'feature_disabled', feature: featureKey });
@@ -690,6 +687,16 @@ module.exports = async (req, res) => {
 
     const user = ctx.user;
     db = getDatabase(req);
+    if (intent === 'edit' && inputImageUrls(body).length === 0) {
+      if (!body.conversationId) throw Object.assign(new Error('Attach an image to edit'), { status: 400 });
+      const conversation = await getOwnedConversation(db, body.conversationId, user.id);
+      const [images] = await db.execute(
+        'SELECT image_url FROM ai_messages WHERE conversation_id = ? AND user_id = ? AND image_url IS NOT NULL ORDER BY id DESC LIMIT 1',
+        [conversation.id, user.id]
+      );
+      if (!images[0]?.image_url) throw Object.assign(new Error('Attach an image to edit'), { status: 400 });
+      body.imageUrls = [images[0].image_url];
+    }
     switch (ctx.action) {
       case 'list':
         payload = await readThrough(req.readCache, conversationListKey(user.id), 5000, () => handleList(db, user));

@@ -1,0 +1,100 @@
+'use strict';
+
+const { moderateSubmission, moderatedBroadcast } = require('./submit-moderation.cjs');
+const table = 'chanpro_moderation_jobs';
+const targets = {
+  post: ['posts', 'user_id'], reply: ['replies', 'user_id'],
+  chat: ['room_chat_history', 'user_id'], dm: ['messages', 'sender_id']
+};
+
+async function enqueue(db, ctx, { kind, targetId, contextId, texts, attachment }) {
+  if (!targetId) return null;
+  const job = {
+    owner_id: String(ctx.user.id), kind, target_id: String(targetId), context_id: contextId || null,
+    texts, attachment: attachment || null, next_attempt: new Date(Date.now() + 15000).toISOString()
+  };
+  const { data, error } = await db.from(table).insert(job).select('id,next_attempt').single();
+  if (error) {
+    console.error('Moderation queue write failed:', error.code);
+    ctx.later.push(review(db, job).catch(logFailure));
+    return null;
+  }
+  ctx.later.push(processJob(db, { ...job, ...data }).catch(logFailure));
+  return data.id;
+}
+
+function logFailure(error) {
+  console.warn('Post-send moderation job failed:', error?.code || error?.status || error?.name);
+}
+
+async function notifyRemoval(db, job) {
+  if (job.kind !== 'chat' && job.kind !== 'dm') return;
+  const chat = job.kind === 'chat';
+  const room = job.context_id;
+  if (!room) return;
+  const channel = db.channel(chat ? 'gather-chanpro-chat-' + encodeURIComponent(room) : 'gather-dm-user-' + room);
+  try {
+    const event = chat ? 'gather' : 'dm-removed';
+    const payload = chat
+      ? { topic: `chanpro-chat/${room}/msg`, message: moderatedBroadcast(room, { msgId: job.target_id, removed: true }) }
+      : { message_id: job.target_id, sender_id: job.owner_id };
+    await channel.httpSend(event, payload);
+  } finally {
+    await db.removeChannel(channel);
+  }
+}
+
+async function review(db, job) {
+  try {
+    await moderateSubmission(job.texts, job.attachment);
+    return 'approved';
+  } catch (error) {
+    if (error.status !== 422 && error.status !== 400) throw error;
+  }
+  const [relation, ownerColumn] = targets[job.kind];
+  const owner = job.kind === 'chat' ? 'id-' + job.owner_id : job.owner_id;
+  let statement = db.from(relation).delete()
+    .eq(job.kind === 'chat' ? 'msg_id' : 'id', job.target_id).eq(ownerColumn, owner);
+  if (job.kind === 'chat') statement = statement.eq('room_name', job.context_id);
+  const { error } = await statement;
+  if (error) throw error;
+  if (job.kind === 'dm' || job.kind === 'post') {
+    const { error: cleanupError } = await db.from('notifications').delete()
+      .eq(job.kind === 'dm' ? 'message_id' : 'post_id', job.target_id);
+    if (cleanupError) logFailure(cleanupError);
+  }
+  await notifyRemoval(db, job).catch(logFailure);
+  return 'removed';
+}
+
+async function processJob(db, job) {
+  const { data: claim, error: claimError } = await db.from(table).update({
+    next_attempt: new Date(Date.now() + 60000).toISOString()
+  }).eq('id', job.id).eq('status', 'pending').eq('next_attempt', job.next_attempt).select('id').maybeSingle();
+  if (claimError) throw claimError;
+  if (!claim) return;
+  const status = await review(db, job);
+  const { error } = await db.from(table).update({
+    status, texts: [], attachment: null, finished_at: new Date().toISOString()
+  }).eq('id', job.id);
+  if (error) throw error;
+}
+
+async function retryJobs(db) {
+  const { data, error } = await db.from(table).select('*').eq('status', 'pending')
+    .lte('next_attempt', new Date().toISOString()).order('next_attempt').limit(10);
+  if (error) throw error;
+  for (const job of data) await processJob(db, job).catch(logFailure);
+  const { error: cleanupError } = await db.from(table).delete()
+    .lt('finished_at', new Date(Date.now() - 86400000).toISOString());
+  if (cleanupError) throw cleanupError;
+}
+
+async function readStatuses(db, ownerId, ids) {
+  const { data, error } = await db.from(table).select('id,kind,target_id,context_id,status')
+    .eq('owner_id', String(ownerId)).in('id', ids);
+  if (error) throw error;
+  return data;
+}
+
+module.exports = { enqueue, retryJobs, readStatuses };
