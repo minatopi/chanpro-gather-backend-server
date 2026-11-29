@@ -29,6 +29,12 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 
 キーとパスワードは Cloudflare の Secret として登録してください。TiDB への接続には `@tidbcloud/serverless` を使います。接続情報は TiDB Cloud の Serverless Driver 用のものを使用します。
 
+## 送信のモデレーションと投稿制限
+
+- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。投稿・投稿への返信・チャット・DM を保存する前に、文章と対応形式の添付画像を `omni-moderation-latest` で審査します。投稿、チャット、DM の送信内容は審査のため OpenAI に送られます。審査に失敗した場合も送信を拒否します。
+- 公開前に Supabase の SQL Editor で [投稿制限用 SQL](supabase/post-rate-limit.sql) を適用します。同じアカウントが5秒以内に2件投稿すると、2件目の投稿は受理し、その時点から10分間の追加投稿を拒否します。投稿作成と制限の記録は同じトランザクションで行います。
+- チャットのリアルタイム配信はサーバーが署名し、新しい画面は署名を検証します。Workers と Vercel の両方を使う場合は同じ `SESSION_SECRET` を設定し、フロントエンドとバックエンドを合わせて更新してください。
+
 ## 公開と切り替え
 
 ```sh
