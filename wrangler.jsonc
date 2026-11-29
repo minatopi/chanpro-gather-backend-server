@@ -1,5 +1,5 @@
 {
-  "name": "chanpro-gather-api",
+  "name": "chanpro-gather-backend-server",
   "main": "worker.mjs",
   "compatibility_date": "2026-11-28",
   "compatibility_flags": ["nodejs_compat"],
@@ -8,7 +8,7 @@
   "triggers": { "crons": ["*/15 * * * *"] },
   "d1_databases": [{
     "binding": "READ_CACHE",
-    "database_name": "chanpro-gather-read-cache",
-    "database_id": "REPLACE_WITH_D1_DATABASE_ID"
+    "database_name": "chanpro-gather-database",
+    "database_id": "1c769bf4-431b-4981-9505-07919790b731"
   }]
 }
