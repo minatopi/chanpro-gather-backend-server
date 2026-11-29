@@ -547,9 +547,8 @@ async function callOpenAIImage(prompt, user, signal, imageUrls) {
       prompt,
       n: 1,
       size: '1024x1024',
-      quality: 'low',
-      output_format: 'webp',
-      output_compression: 75,
+      quality: 'medium',
+      output_format: 'png',
       ...(editing ? { images: imageUrls.map(image_url => ({ image_url })) }
         : { safety_identifier: crypto.createHash('sha256').update(String(user.id)).digest('hex').slice(0, 64) })
     }),
