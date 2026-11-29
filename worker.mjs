@@ -1,5 +1,6 @@
 import secure from './secure.cjs';
 import ai from './ai.cjs';
+import aiSettings from './ai-settings.cjs';
 
 const routes = new Map([
   ['/api/secure', { handler: secure, limit: 4 * 1024 ** 2 }],
@@ -30,9 +31,13 @@ async function readBody(request, limit) {
 }
 
 export default {
-  scheduled(_event, env, ctx) {
-    ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
-      .bind(Date.now()).run());
+  scheduled(event, env, ctx) {
+    if (event.cron === '* * * * *') {
+      ctx.waitUntil(aiSettings.backupPrompts(env.READ_CACHE, env));
+    } else {
+      ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
+        .bind(Date.now()).run());
+    }
   },
 
   async fetch(request, env, ctx) {
@@ -70,6 +75,7 @@ export default {
         body,
         cf: request.cf,
         readCache: env.READ_CACHE,
+        tidbEnv: env,
         waitUntil: promise => ctx.waitUntil(promise)
       }, res);
       return new Response(output, { status: res.statusCode, headers });

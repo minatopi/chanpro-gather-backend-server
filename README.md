@@ -1,6 +1,8 @@
 # Cloudflare Workers への移行
 
-このディレクトリを Wrangler プロジェクトとしてデプロイします。既存の `POST /api/secure` と `POST /api/ai` を提供します。AI の会話・メッセージ・ユーザー設定・利用回数制限の正本は TiDB です。投稿・返信・チャットと認証の正本は Supabase です。
+このディレクトリを Wrangler プロジェクトとしてデプロイします。既存の `POST /api/secure` と `POST /api/ai` を提供します。AI の会話・メッセージ・利用回数制限の正本は TiDB です。投稿・返信・チャットと認証の正本は Supabase です。
+
+AI が応答のたびに読むユーザー別システムプロンプトは、D1 を正本、TiDB の `ai_user_settings` をバックアップにします。既存のプロンプトはユーザーごとの初回読み取り時に TiDB から取り込みます。変更はまず D1 に保存され、定期処理が TiDB に反映します。失敗した書き込みは次回以降に再試行します。D1 のキャッシュ掃除は `read_cache` の期限切れ行だけを削除します。
 
 D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユーザー別 AI 会話一覧を最大 5 秒間キャッシュします。キャッシュの期限切れや D1 障害時は、元のデータベースから取得します。会話を書き込んだり削除したりすると、そのユーザーの一覧キャッシュを無効化します。レプリカの反映待ちでは、期限内の一覧が一時的に表示される場合があります。
 
@@ -10,12 +12,14 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 2. `npx wrangler d1 create chanpro-gather-read-cache` を実行し、発行された ID を `wrangler.jsonc` の `database_id` に設定します。
 3. `npx wrangler d1 migrations apply READ_CACHE --remote` を実行します。ローカル用のスキーマは `--local` で適用します。
 4. Cloudflare ダッシュボードで対象の D1 データベースを開き、Settings で Read Replication を有効にします。キャッシュの読み取りをレプリカにルーティングできます。
-5. Cloudflare Workers の Variables and Secrets に Vercel と同じ値を設定します。ローカル実行時は `server/.dev.vars` に設定できます。
+5. TiDB で [バックアップ用 SQL](tidb/ai-settings-backup.sql) を実行してから Worker を公開します。
+6. Cloudflare Workers の Variables and Secrets に接続設定を登録します。ローカル実行時は `server/.dev.vars` に設定できます。
 
 | 設定 | 用途 |
 | --- | --- |
 | `SUPABASE_URL`、`SUPABASE_SERVICE_ROLE_KEY` | 既存の Supabase プロジェクトへの接続 |
-| `TIDB_HOST`、`TIDB_PORT`、`TIDB_USER`、`TIDB_PASSWORD`、`TIDB_DATABASE` | 既存の TiDB への MySQL/TLS 直接接続。ポート省略時は 4000 |
+| `TIDB_DATABASE_URL` | TiDB Cloud の Serverless Driver 用接続 URL。Secret に登録 |
+| `TIDB_HOST`、`TIDB_USER`、`TIDB_PASSWORD`、`TIDB_DATABASE` | URL を登録しない場合は TiDB Cloud の HTTPS ドライバー対応ホストと既存の資格情報を指定 |
 | `SESSION_SECRET`、`IP_HASH_SECRET` | Vercel で設定していれば同じ値を使用。未設定時は従来どおりサービスロールキーを使用 |
 | `OPENAI_API_KEY` | AI 機能 |
 | `OPENAI_CHAT_MODEL`、`OPENAI_COMPARE_MODEL`、`OPENAI_IMAGE_MODEL` | Vercel 側でモデルを上書きしている場合に設定 |
@@ -23,7 +27,7 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 | `AXIOM_TOKEN`、`AXIOM_DATASET`、`POSTHOG_PROJECT_KEY`、`POSTHOG_API_HOST` | 既存のログ・分析連携を継続する場合に設定 |
 | `SUPABASE_ANON_KEY`、`STICKERS_URL`、`IP_RATE_LIMIT`、`IP_RATE_WINDOW_SECONDS`、`IP_BLOCK_SECONDS` | Vercel 側で設定している場合に引き継ぎ |
 
-キーとパスワードは Cloudflare の Secret として登録してください。TiDB 側では Workers から到達可能な接続先と、有効な TLS 証明書を使用します。既存の TiDB と Supabase のデータはそのまま利用できます。
+キーとパスワードは Cloudflare の Secret として登録してください。TiDB への接続には `@tidbcloud/serverless` を使います。接続情報は TiDB Cloud の Serverless Driver 用のものを使用します。
 
 ## 公開と切り替え
 
@@ -32,7 +36,7 @@ npm run build
 npm run deploy
 ```
 
-Workers の公開 URL で `POST /api/secure` に `{"action":"check-ip"}` を送信し、接続を確認します。続いて公開前のフロントエンドでログイン、チャットの新着と過去ログ、AI 会話の読み書きを確認します。
+Workers の公開 URL で `POST /api/secure` に `{"action":"check-ip"}` を送信し、接続を確認します。続いて公開前のフロントエンドでログイン、チャットの新着と過去ログ、AI 会話の読み書きを確認します。システムプロンプトを変更し、D1 の `backup_pending` が定期処理後に 0 になり、TiDB に同じ値が反映されることを確認します。切り替え後の AI 設定変更は Worker の API に送ってください。
 
 `supabase/reply-delete.sql` を Supabase の SQL Editor で適用すると、ブラウザーからの直接削除を無効にします。返信は、認証済みの本人だけが `reply-delete` API から削除できます。Vercel を公開したままにする場合は、更新済みの `api/secure.js` も再デプロイしてください。
 
@@ -40,4 +44,4 @@ Workers の公開 URL で `POST /api/secure` に `{"action":"check-ip"}` を送�
 
 - [Wrangler の設定](https://developers.cloudflare.com/workers/wrangler/configuration/)
 - [D1 のグローバル読み取りレプリケーション](https://developers.cloudflare.com/d1/best-practices/read-replication/)
-- [Workers から MySQL への直接接続](https://developers.cloudflare.com/workers/databases/connecting-to-databases/)
+- [TiDB Cloud Serverless Driver](https://github.com/tidbcloud/serverless-js)

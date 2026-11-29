@@ -3,6 +3,8 @@
 const crypto = require('node:crypto');
 const { isIP } = require('node:net');
 const { readThrough, invalidate, readAppSettings } = require('./read-cache.cjs');
+const { connectTiDB, execute } = require('./tidb.cjs');
+const { readPrompt, savePrompt } = require('./ai-settings.cjs');
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const OPENAI_CHAT_MODEL = process.env.OPENAI_CHAT_MODEL || 'gpt-6-luna';
@@ -93,35 +95,19 @@ function conversationListKey(userId) {
 }
 
 function getDatabase(req) {
-  const { TIDB_HOST, TIDB_PORT, TIDB_USER, TIDB_PASSWORD, TIDB_DATABASE } = process.env;
-  if (!TIDB_HOST || !TIDB_USER || !TIDB_PASSWORD || !TIDB_DATABASE) {
-    throw Object.assign(new Error('TiDB connection is not configured'), { status: 503 });
-  }
-  const { createConnection } = require('mysql2/promise');
-  let pending;
-  const connect = () => pending ||= createConnection({
-    host: TIDB_HOST, port: Number(TIDB_PORT || 4000), user: TIDB_USER,
-    password: TIDB_PASSWORD, database: TIDB_DATABASE, disableEval: true,
-    connectTimeout: 4000,
-    ssl: { minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true }
-  });
+  const connect = () => connectTiDB(req.tidbEnv);
   return {
-    async getConnection() {
-      const connection = await connect();
-      // This connection is reserved for the request and closed in its finalizer.
-      connection.release = () => {};
-      return connection;
+    settings: req.readCache,
+    async begin() {
+      const transaction = await connect().begin();
+      return {
+        execute: (sql, params) => execute(transaction, sql, params),
+        commit: () => transaction.commit(),
+        rollback: () => transaction.rollback()
+      };
     },
-    async execute(sql, params) {
-      return (await connect()).execute(sql, params);
-    },
-    invalidateList(userId) {
-      return invalidate(req.readCache, conversationListKey(userId));
-    },
-    close() {
-      if (pending) req.waitUntil(pending.then(connection =>
-        connection.end().catch(() => connection.destroy()), () => {}));
-    }
+    execute: (sql, params) => execute(connect(), sql, params),
+    invalidateList: userId => invalidate(req.readCache, conversationListKey(userId))
   };
 }
 
@@ -244,9 +230,8 @@ async function getOwnedConversation(db, conversationId, userId) {
 }
 
 async function saveMessage(db, { conversationId, newTitle, userId, role, messageType = 'text', content = '', imageUrl = null, imageUrls = [] }) {
-  const connection = await db.getConnection();
+  const connection = await db.begin();
   try {
-    await connection.query('BEGIN PESSIMISTIC');
     let title;
     if (conversationId) {
       conversationId = parseConversationId(conversationId);
@@ -278,10 +263,8 @@ async function saveMessage(db, { conversationId, newTitle, userId, role, message
         image_url: imageUrl, image_urls: imageUrls.length ? imageUrls : null, created_at: createdAt }
     };
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
-  } finally {
-    connection.release();
   }
 }
 
@@ -391,27 +374,21 @@ function validateImgBBUrl(value) {
 }
 
 async function handleGetSettings(db, user) {
-  const [rows] = await db.execute('SELECT system_prompt FROM ai_user_settings WHERE user_id = ? LIMIT 1', [user.id]);
-  return { ok: true, systemPrompt: rows[0]?.system_prompt || '' };
+  return { ok: true, systemPrompt: await readPrompt(db.settings, db, user.id) };
 }
 
 async function handleSaveSettings(db, user, body) {
   const prompt = String(body.systemPrompt || '').trim();
-  if (prompt.length > 6000) throw Object.assign(new Error('プロンプトは6,000文字以内にしてください'), { status: 400 });
-  await db.execute(
-    `INSERT INTO ai_user_settings (user_id, system_prompt, updated_at) VALUES (?, ?, NOW())
-     ON DUPLICATE KEY UPDATE system_prompt = VALUES(system_prompt), updated_at = NOW()`,
-    [user.id, prompt]
-  );
+  if (prompt.length > 6000) throw Object.assign(new Error('System prompt exceeds 6000 characters'), { status: 400 });
+  await savePrompt(db.settings, user.id, prompt);
   return { ok: true, systemPrompt: prompt };
 }
 
 async function handleDeleteConversation(db, user, body) {
   const id = String(body.conversationId || '');
   if (!/^\d{1,18}$/.test(id)) throw Object.assign(new Error('Invalid conversation ID'), { status: 400 });
-  const connection = await db.getConnection();
+  const connection = await db.begin();
   try {
-    await connection.query('BEGIN PESSIMISTIC');
     const [rows] = await connection.execute(
       'SELECT id FROM ai_conversations WHERE id = ? AND user_id = ? FOR UPDATE', [id, user.id]
     );
@@ -422,10 +399,8 @@ async function handleDeleteConversation(db, user, body) {
     await db.invalidateList(user.id);
     return { ok: true, deleted: true, conversationId: id };
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
-  } finally {
-    connection.release();
   }
 }
 
@@ -446,18 +421,16 @@ async function handleChat(db, user, body, ctx) {
   const conversationId = conversationSummary.id;
   ctx.extra.conversation_id = conversationId;
   ctx.savedInput = { conversation: conversationSummary, message: userMessage };
-  const [rows] = await db.execute(
-    `SELECT id, role, message_type, content, image_url, image_urls, NULL AS system_prompt
-       FROM (SELECT id, role, message_type, content, image_url, image_urls FROM ai_messages
-              WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 12) AS recent
-     UNION ALL
-     SELECT NULL, NULL, NULL, NULL, NULL, NULL, system_prompt
-       FROM ai_user_settings WHERE user_id = ?
-     ORDER BY id ASC`,
-    [conversationId, user.id, user.id]
-  );
-  const history = rows.filter(row => row.id != null);
-  const system = rows.find(row => row.id == null)?.system_prompt || '';
+  const [[history], system] = await Promise.all([
+    db.execute(
+      `SELECT id, role, message_type, content, image_url, image_urls
+         FROM (SELECT id, role, message_type, content, image_url, image_urls FROM ai_messages
+                WHERE conversation_id = ? AND user_id = ? ORDER BY id DESC LIMIT 12) AS recent
+        ORDER BY id ASC`,
+      [conversationId, user.id]
+    ),
+    readPrompt(db.settings, db, user.id)
+  ]);
   const primary = callOpenAIChat(history, user, system, ctx.signal, body.voiceMode === true);
   let reply;
   if (compare) {
@@ -752,7 +725,6 @@ module.exports = async (req, res) => {
     if (e.feature) payload.feature = e.feature;
     if (e.maintenance) payload.maintenance = true;
   }
-  db?.close();
   const event = buildAiLog({ ctx, status, startedAt, error, req });
   if (event) {
     try {
