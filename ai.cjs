@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { isIP } = require('node:net');
+const { readThrough, invalidate, readAppSettings } = require('./read-cache.cjs');
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY || '';
 const OPENAI_CHAT_MODEL = process.env.OPENAI_CHAT_MODEL || 'gpt-6-luna';
@@ -30,34 +31,16 @@ const AI_FEATURES = {
 const FEATURE_OF_ACTION = {};
 for (const [key, f] of Object.entries(AI_FEATURES)) for (const a of f.actions) FEATURE_OF_ACTION[a] = key;
 
-const SETTINGS_KEYS = ['server_enabled', 'server_disabled_message',
-  ...Object.keys(AI_FEATURES).flatMap(key => ['feature_' + key, 'feature_' + key + '_message'])];
-let settingsCache = { expires: 0, value: new Map() };
-let settingsRefresh;
-async function getSettings() {
-  if (Date.now() < settingsCache.expires) {
-    if (settingsCache.error) throw settingsCache.error;
-    return settingsCache.value;
-  }
+async function getSettings(cache) {
   const sb = getSupabase();
-  if (!sb) return settingsCache.value;
-  if (!settingsRefresh) {
-    settingsRefresh = (async () => {
-      try {
-        const { data, error } = await sb.from('app_settings').select('key,value')
-          .in('key', SETTINGS_KEYS).abortSignal(AbortSignal.timeout(2500));
-        if (error) throw error;
-        settingsCache = { expires: Date.now() + 5000, value: new Map((data || []).map(row => [row.key, row.value])) };
-      } catch (error) {
-        console.warn('app_settings read failed:', error?.message || error);
-        const unavailable = Object.assign(new Error('\u0041I\u306e\u7a3c\u50cd\u8a2d\u5b9a\u3092\u78ba\u8a8d\u3067\u304d\u307e\u305b\u3093'), { status: 503, code: 'settings_unavailable' });
-        settingsCache = { expires: Date.now() + 1000, error: unavailable };
-        throw unavailable;
-      }
-      return settingsCache.value;
-    })().finally(() => { settingsRefresh = null; });
+  if (!sb) return new Map();
+  try {
+    const rows = await readAppSettings(cache, sb);
+    return new Map(rows.map(row => [row.key, row.value]));
+  } catch (error) {
+    console.warn('app_settings read failed:', error?.message || error);
+    throw Object.assign(new Error('AI settings unavailable'), { status: 503, code: 'settings_unavailable' });
   }
-  return settingsRefresh;
 }
 const isOn = (map, key) => !(map.has(key) && map.get(key) === false);
 const textSetting = (map, key, fallback) => (typeof map.get(key) === 'string' && map.get(key)) || fallback;
@@ -105,24 +88,39 @@ async function assertIpNotBanned(ip) {
   }
 }
 
-const replicaActions = new Set(['list', 'history', 'settings']);
+function conversationListKey(userId) {
+  return 'tidb:ai-list:' + crypto.createHash('sha256').update(String(userId)).digest('hex');
+}
 
-function getDatabase(req, res, action) {
-  if (!req.aiDatabase) throw Object.assign(new Error('AI_DB D1 binding is required'), { status: 503 });
-  const bookmark = req.headers['x-d1-bookmark'];
-  const session = req.aiDatabase.withSession(replicaActions.has(action)
-    ? bookmark || 'first-unconstrained'
-    : 'first-primary');
+function getDatabase(req) {
+  const { TIDB_HOST, TIDB_PORT, TIDB_USER, TIDB_PASSWORD, TIDB_DATABASE } = process.env;
+  if (!TIDB_HOST || !TIDB_USER || !TIDB_PASSWORD || !TIDB_DATABASE) {
+    throw Object.assign(new Error('TiDB connection is not configured'), { status: 503 });
+  }
+  const { createConnection } = require('mysql2/promise');
+  let pending;
+  const connect = () => pending ||= createConnection({
+    host: TIDB_HOST, port: Number(TIDB_PORT || 4000), user: TIDB_USER,
+    password: TIDB_PASSWORD, database: TIDB_DATABASE, disableEval: true,
+    connectTimeout: 4000,
+    ssl: { minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true }
+  });
   return {
-    prepare: (sql, params) => session.prepare(sql).bind(...params),
-    async execute(sql, params) {
-      const result = await this.prepare(sql, params).all();
-      return [result.results];
+    async getConnection() {
+      const connection = await connect();
+      // This connection is reserved for the request and closed in its finalizer.
+      connection.release = () => {};
+      return connection;
     },
-    batch: statements => session.batch(statements),
-    sendBookmark() {
-      const next = session.getBookmark();
-      if (next) res.setHeader('X-D1-Bookmark', next);
+    async execute(sql, params) {
+      return (await connect()).execute(sql, params);
+    },
+    invalidateList(userId) {
+      return invalidate(req.readCache, conversationListKey(userId));
+    },
+    close() {
+      if (pending) req.waitUntil(pending.then(connection =>
+        connection.end().catch(() => connection.destroy()), () => {}));
     }
   };
 }
@@ -200,18 +198,24 @@ async function rateLimit(db, ip, kind, cost = 1) {
   const normalized = normalizeIp(ip);
   const canonical = isIP(normalized) === 6 ? new URL('http://[' + normalized + ']').hostname : normalized;
   const key = crypto.createHmac('sha256', IP_HASH_SECRET || SESSION_SECRET).update(canonical).digest('hex');
-  const now = Math.floor(Date.now() / 1000);
-  const cutoff = now - seconds;
-  const [updated] = await db.execute(
-    `INSERT INTO ai_ip_limits (ip_key, action, window_start, request_count) VALUES (?, ?, ?, ?)
-     ON CONFLICT(ip_key, action) DO UPDATE SET
-       request_count = CASE WHEN window_start <= ? THEN excluded.request_count ELSE request_count + excluded.request_count END,
-       window_start = CASE WHEN window_start <= ? THEN excluded.window_start ELSE window_start END
-     WHERE window_start <= ? OR request_count <= ?
-     RETURNING request_count`,
-    [key, kind, now, cost, cutoff, cutoff, cutoff, limit - cost]
+  const update = () => db.execute(
+    `UPDATE ai_ip_limits
+        SET request_count = IF(window_start <= UNIX_TIMESTAMP() - ?, ?, request_count + ?),
+            window_start = IF(window_start <= UNIX_TIMESTAMP() - ?, UNIX_TIMESTAMP(), window_start)
+      WHERE ip_key = ? AND action = ?
+        AND (window_start <= UNIX_TIMESTAMP() - ? OR request_count <= ?)`,
+    [seconds, cost, cost, seconds, key, kind, seconds, limit - cost]
   );
-  if (!updated.length) {
+  const [updated] = await update();
+  if (updated.affectedRows === 1) return;
+  const [inserted] = await db.execute(
+    'INSERT IGNORE INTO ai_ip_limits (ip_key, action, window_start, request_count) VALUES (?, ?, UNIX_TIMESTAMP(), ?)',
+    [key, kind, cost]
+  );
+  if (inserted.affectedRows === 1) return;
+  // Another invocation can create or reset the row between our first two statements.
+  const [retry] = await update();
+  if (retry.affectedRows !== 1) {
     throw Object.assign(new Error('\u5229\u7528\u56de\u6570\u306e\u4e0a\u9650\u306b\u9054\u3057\u307e\u3057\u305f\u3002\u6642\u9593\u3092\u304a\u3044\u3066\u304a\u8a66\u3057\u304f\u3060\u3055\u3044\u3002'), { status: 429, code: 'rate_limited' });
   }
 }
@@ -240,36 +244,45 @@ async function getOwnedConversation(db, conversationId, userId) {
 }
 
 async function saveMessage(db, { conversationId, newTitle, userId, role, messageType = 'text', content = '', imageUrl = null, imageUrls = [] }) {
-  const createdAt = new Date().toISOString();
-  const message = [role, messageType, content, imageUrl, imageUrls.length ? JSON.stringify(imageUrls) : null, createdAt];
-  const insert = `INSERT INTO ai_messages
-    (conversation_id, user_id, role, message_type, content, image_url, image_urls, created_at)
-    SELECT id, user_id, ?, ?, ?, ?, ?, ? FROM ai_conversations`;
-  let result;
-  let title;
-  if (conversationId) {
-    const conversation = await getOwnedConversation(db, conversationId, userId);
-    title = conversation.title;
-    [result] = await db.execute(
-      insert + ' WHERE id = ? AND user_id = ? RETURNING id, conversation_id',
-      [...message, conversation.id, userId]
+  const connection = await db.getConnection();
+  try {
+    await connection.query('BEGIN PESSIMISTIC');
+    let title;
+    if (conversationId) {
+      conversationId = parseConversationId(conversationId);
+      const [rows] = await connection.execute(
+        'SELECT title FROM ai_conversations WHERE id = ? AND user_id = ? FOR UPDATE', [conversationId, userId]
+      );
+      if (!rows.length) throw Object.assign(new Error('\u4f1a\u8a71\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093'), { status: 404 });
+      title = rows[0].title;
+    } else {
+      title = String(newTitle || '\u65b0\u3057\u3044\u30c1\u30e3\u30c3\u30c8').replace(/\s+/g, ' ').trim().slice(0, 80);
+      const [created] = await connection.execute(
+        'INSERT INTO ai_conversations (user_id, title, created_at, updated_at) VALUES (?, ?, NOW(), NOW())', [userId, title]
+      );
+      conversationId = String(created.insertId);
+    }
+    const createdAt = new Date(Math.floor(Date.now() / 1000) * 1000);
+    const [result] = await connection.execute(
+      'INSERT INTO ai_messages (conversation_id,user_id,role,message_type,content,image_url,image_urls,created_at) VALUES (?,?,?,?,?,?,?,?)',
+      [conversationId, userId, role, messageType, content, imageUrl, imageUrls.length ? JSON.stringify(imageUrls) : null, createdAt]
     );
-  } else {
-    title = String(newTitle || '\u65b0\u3057\u3044\u30c1\u30e3\u30c3\u30c8').replace(/\s+/g, ' ').trim().slice(0, 80);
-    const token = crypto.randomUUID();
-    const [, inserted] = await db.batch([
-      db.prepare('INSERT INTO ai_conversations (user_id, title, created_at, updated_at, creation_token) VALUES (?, ?, ?, ?, ?)',
-        [userId, title, createdAt, createdAt, token]),
-      db.prepare(insert + ' WHERE creation_token = ? AND user_id = ? RETURNING id, conversation_id', [...message, token, userId])
-    ]);
-    result = inserted.results;
+    if (role === 'assistant') {
+      await connection.execute('UPDATE ai_conversations SET updated_at = NOW() WHERE id = ? AND user_id = ?', [conversationId, userId]);
+    }
+    await connection.commit();
+    await db.invalidateList(userId);
+    return {
+      conversation: { id: conversationId, title },
+      message: { id: String(result.insertId), role, message_type: messageType, content,
+        image_url: imageUrl, image_urls: imageUrls.length ? imageUrls : null, created_at: createdAt }
+    };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
   }
-  if (!result.length) throw Object.assign(new Error('Conversation not found'), { status: 404 });
-  return {
-    conversation: { id: String(result[0].conversation_id), title },
-    message: { id: String(result[0].id), role, message_type: messageType, content,
-      image_url: imageUrl, image_urls: imageUrls.length ? imageUrls : null, created_at: createdAt }
-  };
 }
 
 async function handleList(db, user) {
@@ -386,9 +399,9 @@ async function handleSaveSettings(db, user, body) {
   const prompt = String(body.systemPrompt || '').trim();
   if (prompt.length > 6000) throw Object.assign(new Error('プロンプトは6,000文字以内にしてください'), { status: 400 });
   await db.execute(
-    `INSERT INTO ai_user_settings (user_id, system_prompt, updated_at) VALUES (?, ?, ?)
-     ON CONFLICT(user_id) DO UPDATE SET system_prompt = excluded.system_prompt, updated_at = excluded.updated_at`,
-    [user.id, prompt, new Date().toISOString()]
+    `INSERT INTO ai_user_settings (user_id, system_prompt, updated_at) VALUES (?, ?, NOW())
+     ON DUPLICATE KEY UPDATE system_prompt = VALUES(system_prompt), updated_at = NOW()`,
+    [user.id, prompt]
   );
   return { ok: true, systemPrompt: prompt };
 }
@@ -396,11 +409,24 @@ async function handleSaveSettings(db, user, body) {
 async function handleDeleteConversation(db, user, body) {
   const id = String(body.conversationId || '');
   if (!/^\d{1,18}$/.test(id)) throw Object.assign(new Error('Invalid conversation ID'), { status: 400 });
-  const [rows] = await db.execute(
-    'DELETE FROM ai_conversations WHERE id = ? AND user_id = ? RETURNING id', [id, user.id]
-  );
-  if (!rows.length) throw Object.assign(new Error('Conversation not found'), { status: 404 });
-  return { ok: true, deleted: true, conversationId: id };
+  const connection = await db.getConnection();
+  try {
+    await connection.query('BEGIN PESSIMISTIC');
+    const [rows] = await connection.execute(
+      'SELECT id FROM ai_conversations WHERE id = ? AND user_id = ? FOR UPDATE', [id, user.id]
+    );
+    if (!rows.length) throw Object.assign(new Error('\u4f1a\u8a71\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093'), { status: 404 });
+    await connection.execute('DELETE FROM ai_messages WHERE conversation_id = ? AND user_id = ?', [id, user.id]);
+    await connection.execute('DELETE FROM ai_conversations WHERE id = ? AND user_id = ?', [id, user.id]);
+    await connection.commit();
+    await db.invalidateList(user.id);
+    return { ok: true, deleted: true, conversationId: id };
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
 }
 
 async function handleChat(db, user, body, ctx) {
@@ -646,9 +672,8 @@ module.exports = async (req, res) => {
   const ctx = { action: 'unknown', user: null, ip: getClientIp(req), extra: null, images: [] };
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-D1-Bookmark');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Cache-Control', 'no-store');
-  res.setHeader('Access-Control-Expose-Headers', 'X-D1-Bookmark');
   if (req.method === 'OPTIONS') {
     res.setHeader('Access-Control-Max-Age', '600');
     res.statusCode = 204;
@@ -672,7 +697,7 @@ module.exports = async (req, res) => {
     // 1) サーバー全体の停止(管理サイトの「停止設定」)
     const session = readSession(req);
     const [settingsCheck, ipCheck, authCheck] = await Promise.allSettled([
-      getSettings(), assertIpNotBanned(ctx.ip), authenticate(session)
+      getSettings(req.readCache), assertIpNotBanned(ctx.ip), authenticate(session)
     ]);
     if (settingsCheck.status === 'rejected') throw settingsCheck.reason;
     const settings = settingsCheck.value;
@@ -692,9 +717,11 @@ module.exports = async (req, res) => {
     }
 
     const user = ctx.user;
-    db = getDatabase(req, res, ctx.action);
+    db = getDatabase(req);
     switch (ctx.action) {
-      case 'list': payload = await handleList(db, user); break;
+      case 'list':
+        payload = await readThrough(req.readCache, conversationListKey(user.id), 5000, () => handleList(db, user));
+        break;
       case 'settings': payload = await handleGetSettings(db, user); break;
       case 'save-settings': payload = await handleSaveSettings(db, user, body); break;
       case 'delete': payload = await handleDeleteConversation(db, user, body); break;
@@ -725,6 +752,7 @@ module.exports = async (req, res) => {
     if (e.feature) payload.feature = e.feature;
     if (e.maintenance) payload.maintenance = true;
   }
+  db?.close();
   const event = buildAiLog({ ctx, status, startedAt, error, req });
   if (event) {
     try {
@@ -733,7 +761,6 @@ module.exports = async (req, res) => {
       console.warn('AI background logging unavailable:', error?.message || error);
     }
   }
-  db?.sendBookmark();
   sendJson(res, status, payload);
 };
 

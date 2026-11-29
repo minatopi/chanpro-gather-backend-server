@@ -1,4 +1,5 @@
-process.noDeprecation=!0;
+'use strict';
+const { readAppSettings } = require('./read-cache.cjs');
 const{createClient:createClient}=require("@supabase/supabase-js"),crypto=require("node:crypto"),SUPABASE_URL=process.env.SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY=process.env.SUPABASE_SERVICE_ROLE_KEY,SUPABASE_ANON_KEY=process.env.SUPABASE_ANON_KEY||"",IMGBB_API_KEY=process.env.IMGBB_API_KEY||"",IP_HASH_SECRET=process.env.IP_HASH_SECRET||process.env.SUPABASE_SERVICE_ROLE_KEY||"",POSTHOG_PROJECT_KEY=process.env.POSTHOG_PROJECT_KEY||"",SESSION_SECRET=process.env.SESSION_SECRET||process.env.SUPABASE_SERVICE_ROLE_KEY||"",POSTHOG_API_HOST=(process.env.POSTHOG_API_HOST||"https://us.i.posthog.com").replace(/\/$/,""),IP_RATE_LIMIT=Math.max(20,Number(process.env.IP_RATE_LIMIT||120)),IP_RATE_WINDOW_SECONDS=Math.max(60,Number(process.env.IP_RATE_WINDOW_SECONDS||300)),IP_BLOCK_SECONDS=Math.min(1800,Math.max(60,Number(process.env.IP_BLOCK_SECONDS)||1800)),SERVER_COUNT_HASHTAGS=!0,STICKERS_URL=process.env.STICKERS_URL||"https://minatopi.github.io/chanpro-chat-edit/stickers.json",AXIOM_TOKEN=process.env.AXIOM_TOKEN||"",AXIOM_DATASET=process.env.AXIOM_DATASET||"chanpro";
 
 const LOG_TIMEOUT_MS=2500;
@@ -14,9 +15,24 @@ async function axiomIngest(events){if(AXIOM_TOKEN&&events.length)try{await fetch
 async function axiomLog(type,ip,props={}){return axiomIngest([{_time:(new Date).toISOString(),source:"gather-api",type:type,ip:ip,...ipInfoCache.get(ip)||{},...props}])}
 
 /* ---- [管理サイト連携] 停止設定(app_settings)。5秒キャッシュ、取得失敗時は「稼働中」とみなす ---- */
-let settingsCache={at:0,map:new Map};
+const settingsByRequest = new WeakMap();
+let lastSettings = new Map();
 
-async function getSettings(db){if(Date.now()-settingsCache.at<5e3)return settingsCache.map;try{const{data:data,error:error}=await db.from("app_settings").select("key,value");if(error)throw error;settingsCache={at:Date.now(),map:new Map((data||[]).map(r=>[r.key,r.value]))}}catch(e){settingsCache.at=Date.now()-3e3,console.warn("app_settings read failed:",e?.message||e)}return settingsCache.map}
+async function getSettings(db) {
+  const request = settingsByRequest.get(db);
+  if (!request.settings) {
+    request.settings = (async () => {
+      try {
+        const rows = await readAppSettings(request.cache, db);
+        lastSettings = new Map(rows.map(row => [row.key, row.value]));
+      } catch (error) {
+        console.warn('app_settings read failed:', error?.message || error);
+      }
+      return lastSettings;
+    })();
+  }
+  return request.settings;
+}
 
 async function isEnabled(db,key){const map=await getSettings(db);return!(map.has(key)&&!1===map.get(key))}
 
@@ -69,7 +85,7 @@ const USER_COLUMNS="id,username,password_hash,role,verified,ban_until,ban_count,
 
 async function authenticateSession(db,req){const session=readSession(req),{data:user,error:error}=await db.from("users").select(USER_COLUMNS).eq("id",session.sub).maybeSingle();if(error)throw error;if(!user)throw sessionFailure("ユーザーが見つかりません。再ログインしてください");if(user.ban_until&&new Date(user.ban_until).getTime()>Date.now())throw fail("このアカウントはBANされています",403);return delete user.password_hash,{user:user}}
 
-function client(req){if(!SUPABASE_URL||!SUPABASE_SERVICE_ROLE_KEY)throw new Error("Vercel環境変数が設定されていません");return createClient(SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:!1,autoRefreshToken:!1,detectSessionInUrl:!1},global:{fetch:(...args)=>fetch(...args)}})}
+function client(req){if(!SUPABASE_URL||!SUPABASE_SERVICE_ROLE_KEY)throw new Error("Vercel環境変数が設定されていません");const db=createClient(SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY,{auth:{persistSession:!1,autoRefreshToken:!1,detectSessionInUrl:!1},global:{fetch:(...args)=>fetch(...args)}});settingsByRequest.set(db,{cache:req.readCache});return db}
 
 function credentials(body){const username=String(body.username||"").trim(),password=String(body.password||"");if(!username||!password)throw fail("ユーザー名とパスワードを入力してください",400);if(username.length>100||password.length>1024)throw fail("入力が長すぎます",400);return{username:username,password:password}}
 

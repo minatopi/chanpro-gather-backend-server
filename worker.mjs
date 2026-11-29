@@ -30,6 +30,11 @@ async function readBody(request, limit) {
 }
 
 export default {
+  scheduled(_event, env, ctx) {
+    ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
+      .bind(Date.now()).run());
+  },
+
   async fetch(request, env, ctx) {
     const route = routes.get(new URL(request.url).pathname);
     if (!route) return new Response('Not found', { status: 404 });
@@ -64,7 +69,7 @@ export default {
         headers: Object.fromEntries(request.headers),
         body,
         cf: request.cf,
-        aiDatabase: env.AI_DB,
+        readCache: env.READ_CACHE,
         waitUntil: promise => ctx.waitUntil(promise)
       }, res);
       return new Response(output, { status: res.statusCode, headers });
