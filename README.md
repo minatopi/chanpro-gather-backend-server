@@ -35,6 +35,17 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 - 公開前に Supabase の SQL Editor で [初回の投稿制限 SQL](supabase/post-rate-limit.sql) を適用し、続けて [送信後審査・連投制限の更新 SQL](supabase/post-send-moderation.sql) を適用します。同じアカウントから5秒以内に2件目の投稿リクエストが来ると、その投稿を拒否し、その時点から10分間の追加投稿も拒否します。並行リクエストに対応するため、投稿枠の確保は投稿作成 RPC の前に行います。
 - チャットのリアルタイム配信はサーバーが署名し、新しい画面は署名を検証します。Workers と Vercel の両方を使う場合は同じ `SESSION_SECRET` を設定し、フロントエンドとバックエンドを合わせて更新してください。
 
+Supabase で `chanpro_reserve_post` がスキーマキャッシュに見つからない場合、Workers は一時的に D1 で同じ投稿間隔を適用します。SQL を適用すると Supabase に戻ります。D1 に記録した制限状態は Supabase には引き継がれません。
+
+SQL Editor で次のクエリを実行すると、投稿制限関数と審査キューの作成を確認できます。
+
+```sql
+SELECT to_regprocedure('public.chanpro_reserve_post(text)') AS post_rate_limit,
+       to_regclass('public.chanpro_moderation_jobs') AS moderation_queue;
+```
+
+キューが未作成でも、Workers はリクエスト後に DM の審査と削除を試みます。キューを作成すると、審査サービスや通信が一時的に失敗した場合に定期処理で再試行できます。DM の検証時は、送信後に審査キューの `status` が `approved` または `removed` に変わることを確認してください。
+
 ## 公開と切り替え
 
 ```sh

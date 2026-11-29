@@ -13,7 +13,12 @@ async function enqueue(db, ctx, { kind, targetId, contextId, texts, attachment }
     owner_id: String(ctx.user.id), kind, target_id: String(targetId), context_id: contextId || null,
     texts, attachment: attachment || null, next_attempt: new Date(Date.now() + 15000).toISOString()
   };
-  const { data, error } = await db.from(table).insert(job).select('id,next_attempt').single();
+  let data, error;
+  try {
+    ({ data, error } = await db.from(table).insert(job).select('id,next_attempt').single());
+  } catch (cause) {
+    error = cause;
+  }
   if (error) {
     console.error('Moderation queue write failed:', error.code);
     ctx.later.push(review(db, job).catch(logFailure));
@@ -29,16 +34,27 @@ function logFailure(error) {
 
 async function notifyRemoval(db, job) {
   if (job.kind !== 'chat' && job.kind !== 'dm') return;
-  const chat = job.kind === 'chat';
+  if (job.kind === 'dm') {
+    const users = new Set([job.owner_id, job.context_id].filter(Boolean));
+    await Promise.all(Array.from(users, userId => sendRemoval(
+      db, 'gather-dm-user-' + userId, 'dm-removed', { message_id: job.target_id }
+    ).catch(logFailure)));
+    return;
+  }
   const room = job.context_id;
-  if (!room) return;
-  const channel = db.channel(chat ? 'gather-chanpro-chat-' + encodeURIComponent(room) : 'gather-dm-user-' + room);
+  if (room) await sendRemoval(db, 'gather-chanpro-chat-' + encodeURIComponent(room), 'gather', {
+    topic: `chanpro-chat/${room}/msg`,
+    message: moderatedBroadcast(room, { msgId: job.target_id, removed: true })
+  });
+}
+
+async function sendRemoval(db, topic, event, payload) {
+  const channel = db.channel(topic);
   try {
-    const event = chat ? 'gather' : 'dm-removed';
-    const payload = chat
-      ? { topic: `chanpro-chat/${room}/msg`, message: moderatedBroadcast(room, { msgId: job.target_id, removed: true }) }
-      : { message_id: job.target_id, sender_id: job.owner_id };
-    await channel.httpSend(event, payload);
+    const result = await channel.httpSend(event, payload);
+    if (result?.error || result?.status === 'error') {
+      throw result.error || new Error('Moderation removal broadcast failed');
+    }
   } finally {
     await db.removeChannel(channel);
   }

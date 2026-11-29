@@ -1,5 +1,13 @@
 BEGIN;
 
+CREATE TABLE IF NOT EXISTS public.chanpro_post_cooldowns (
+  user_id text PRIMARY KEY,
+  last_post_at timestamptz,
+  blocked_until timestamptz
+);
+ALTER TABLE public.chanpro_post_cooldowns ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.chanpro_post_cooldowns FROM PUBLIC, anon, authenticated;
+
 DROP TRIGGER IF EXISTS chanpro_post_cooldown ON public.posts;
 
 CREATE OR REPLACE FUNCTION public.chanpro_reserve_post(p_user_id text)
@@ -45,5 +53,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON public.chanpro_moderation_jobs TO servic
 CREATE INDEX IF NOT EXISTS chanpro_moderation_pending ON public.chanpro_moderation_jobs(next_attempt)
   WHERE status = 'pending';
 REVOKE INSERT, UPDATE ON public.messages FROM PUBLIC, anon, authenticated;
+
+NOTIFY pgrst, 'reload schema';
 
 COMMIT;

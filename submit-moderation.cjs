@@ -69,10 +69,43 @@ function postRateLimitError(error) {
   return Object.assign(failure(`連続投稿のため投稿を一時制限しています。あと ${retryAfter} 秒で再投稿できます。`, 429), { retryAfter });
 }
 
-async function reservePost(db, userId) {
+const fallbackCooldownSql = `INSERT INTO post_cooldown_fallback (user_id, last_post_at, blocked_until)
+  VALUES (?1, ?2, 0)
+  ON CONFLICT(user_id) DO UPDATE SET
+    blocked_until = CASE
+      WHEN blocked_until > ?2 THEN blocked_until
+      WHEN last_post_at >= ?2 - 5000 THEN ?2 + 600000
+      ELSE 0 END,
+    last_post_at = CASE
+      WHEN blocked_until > ?2 OR last_post_at >= ?2 - 5000 THEN last_post_at
+      ELSE ?2 END
+  RETURNING blocked_until`;
+
+async function reserveWorkerPost(d1, userId) {
+  const now = Date.now();
+  const reserve = () => d1.prepare(fallbackCooldownSql).bind(String(userId), now).first();
+  let row;
+  try {
+    row = await reserve();
+  } catch (error) {
+    if (!String(error?.message).includes('no such table: post_cooldown_fallback')) throw error;
+    await d1.prepare(`CREATE TABLE IF NOT EXISTS post_cooldown_fallback (
+      user_id TEXT PRIMARY KEY, last_post_at INTEGER NOT NULL, blocked_until INTEGER NOT NULL
+    )`).run();
+    row = await reserve();
+  }
+  return Math.max(0, Math.ceil((row.blocked_until - now) / 1000));
+}
+
+async function reservePost(db, userId, fallbackD1) {
   const { data, error } = await db.rpc('chanpro_reserve_post', { p_user_id: String(userId) });
-  if (error) throw error;
-  if (data > 0) throw postRateLimitError({ code: 'PT429', message: 'CHANPRO_POST_COOLDOWN', details: data });
+  let seconds = data;
+  if (error) {
+    if (error.code !== 'PGRST202' || !String(error.message).includes('chanpro_reserve_post')) throw error;
+    if (!fallbackD1) throw failure('投稿制限のデータベース設定を更新してください。', 503);
+    seconds = await reserveWorkerPost(fallbackD1, userId);
+  }
+  if (seconds > 0) throw postRateLimitError({ code: 'PT429', message: 'CHANPRO_POST_COOLDOWN', details: seconds });
 }
 
 let chatKeys;
