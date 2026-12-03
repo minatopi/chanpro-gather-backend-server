@@ -1,6 +1,7 @@
 {
   "name": "chanpro-gather-backend-server",
   "main": "worker.mjs",
+  "rules": [{ "type": "Text", "globs": ["**/index.html"], "fallthrough": true }],
   "compatibility_date": "2026-11-28",
   "compatibility_flags": ["nodejs_compat"],
   "keep_vars": true,

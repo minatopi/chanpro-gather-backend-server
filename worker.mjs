@@ -4,6 +4,7 @@ import aiSettings from './ai-settings.cjs';
 import submissionJobs from './submission-jobs.cjs';
 import { createClient } from '@supabase/supabase-js';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import adminAiPage from '../index.html';
 
 const adminAiPath = '/api/admin-ai';
 
@@ -51,6 +52,11 @@ export default {
 
   async fetch(request, env, ctx) {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/admin-ai' && request.method === 'GET') {
+      return new Response(adminAiPage, {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+      });
+    }
     const route = routes.get(pathname);
     if (!route) return new Response('Not found', { status: 404 });
 
