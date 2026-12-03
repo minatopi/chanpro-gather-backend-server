@@ -3,10 +3,14 @@ import ai from './ai.cjs';
 import aiSettings from './ai-settings.cjs';
 import submissionJobs from './submission-jobs.cjs';
 import { createClient } from '@supabase/supabase-js';
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+const adminAiPath = '/api/admin-ai';
 
 const routes = new Map([
   ['/api/secure', { handler: secure, limit: 4 * 1024 ** 2 }],
-  ['/api/ai', { handler: ai, limit: 5 * 1024 ** 2 }]
+  ['/api/ai', { handler: ai, limit: 5 * 1024 ** 2 }],
+  [adminAiPath, { handler: ai, limit: 5 * 1024 ** 2 }]
 ]);
 
 async function readBody(request, limit) {
@@ -46,7 +50,8 @@ export default {
   },
 
   async fetch(request, env, ctx) {
-    const route = routes.get(new URL(request.url).pathname);
+    const pathname = new URL(request.url).pathname;
+    const route = routes.get(pathname);
     if (!route) return new Response('Not found', { status: 404 });
 
     const headers = new Headers({
@@ -63,6 +68,18 @@ export default {
     const reject = (error, status) => Response.json({ error }, { status, headers });
 
     try {
+      let adminUser;
+      if (pathname === adminAiPath && request.method === 'POST') {
+        if (!env.ADMIN_AI_PASSWORD || !env.ADMIN_AI_USER_ID) {
+          return reject('Admin AI is not configured', 503);
+        }
+        const authorization = request.headers.get('authorization') || '';
+        const digest = value => createHash('sha256').update(value).digest();
+        if (!timingSafeEqual(digest(authorization), digest('Bearer ' + env.ADMIN_AI_PASSWORD))) {
+          return reject('Invalid password', 401);
+        }
+        adminUser = { id: env.ADMIN_AI_USER_ID, username: 'Admin AI', role: 'admin' };
+      }
       const raw = request.method === 'POST' ? await readBody(request, route.limit) : '';
       if (raw === null) return reject('Request body too large', 413);
       let body;
@@ -82,7 +99,7 @@ export default {
         readCache: env.READ_CACHE,
         tidbEnv: env,
         waitUntil: promise => ctx.waitUntil(promise)
-      }, res);
+      }, res, adminUser);
       return new Response(output, { status: res.statusCode, headers });
     } catch (error) {
       console.error('Worker request failed', error);

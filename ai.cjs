@@ -408,7 +408,7 @@ async function handleChat(db, user, body, ctx) {
   const message = String(body.message || '').trim();
   const imageUrls = inputImageUrls(body);
   const imageUrl = imageUrls[0] || null;
-  await rateLimit(db, ctx.ip, 'chat');
+  if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'chat');
   if (!message && !imageUrl) throw Object.assign(new Error('メッセージまたは画像を入力してください'), { status: 400 });
   if (message.length > 12000) throw Object.assign(new Error('メッセージは12,000文字以内にしてください'), { status: 400 });
   ctx.extra = { message_length: message.length, has_image: !!imageUrl, new_conversation: !body.conversationId };
@@ -450,7 +450,7 @@ async function handleSpeech(db, user, body, ctx) {
   );
   if (!rows[0]?.content) throw Object.assign(new Error('\u56de\u7b54\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093'), { status: 404 });
   if (!OPENAI_API_KEY) throw Object.assign(new Error('OPENAI_API_KEY is not configured'), { status: 503 });
-  await rateLimit(db, ctx.ip, 'speech');
+  if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'speech');
   const delivery = {
     happy: 'Bright, delighted, and genuinely enthusiastic, with a smile in the voice.',
     sad: 'Gentle, unhurried, and compassionate, with soft pauses.',
@@ -513,7 +513,7 @@ async function uploadToImgBB(base64, signal, maxBytes = 3 * 1024 * 1024) {
 }
 
 async function handleUpload(db, body, ctx) {
-  await rateLimit(db, ctx.ip, 'upload');
+  if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'upload');
   const up = await uploadToImgBB(body.imageBase64, ctx.signal);
   ctx.images.push({ kind: 'upload', url: up.url, delete_url: up.deleteUrl, size_bytes: up.size, via: 'upload' });
   return { ok: true, imageUrl: up.url };
@@ -551,7 +551,7 @@ async function callOpenAIImage(prompt, user, signal, imageUrls) {
 }
 
 async function handleImage(db, user, body, ctx) {
-  await rateLimit(db, ctx.ip, 'image');
+  if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'image');
   const imageUrls = inputImageUrls(body);
   const prompt = cleanText(body.prompt, 3000, '画像の説明');
   ctx.extra = { prompt_length: prompt.length, image_count: imageUrls.length };
@@ -622,9 +622,10 @@ function buildAiLog({ ctx, status, startedAt, error, req }) {
   return event;
 }
 
-module.exports = async (req, res) => {
+module.exports = async (req, res, adminUser) => {
   const startedAt = Date.now();
   const ctx = { action: 'unknown', user: null, ip: getClientIp(req), extra: null, images: [] };
+  ctx.adminAi = Boolean(adminUser);
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -650,9 +651,9 @@ module.exports = async (req, res) => {
     }
 
     // 1) サーバー全体の停止(管理サイトの「停止設定」)
-    const session = readSession(req);
+    const session = adminUser || readSession(req);
     const [settingsCheck, ipCheck, authCheck] = await Promise.allSettled([
-      getSettings(req.readCache), assertIpNotBanned(ctx.ip), authenticate(session)
+      getSettings(req.readCache), assertIpNotBanned(ctx.ip), adminUser || authenticate(session)
     ]);
     if (settingsCheck.status === 'rejected') throw settingsCheck.reason;
     const settings = settingsCheck.value;

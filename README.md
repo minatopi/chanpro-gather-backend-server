@@ -62,3 +62,18 @@ Workers の公開 URL で `POST /api/secure` に `{"action":"check-ip"}` を送�
 - [Wrangler の設定](https://developers.cloudflare.com/workers/wrangler/configuration/)
 - [D1 のグローバル読み取りレプリケーション](https://developers.cloudflare.com/d1/best-practices/read-replication/)
 - [TiDB Cloud Serverless Driver](https://github.com/tidbcloud/serverless-js)
+
+## 管理者用 AI
+
+ルートの `index.html` をブラウザーで直接開けます。画面でデプロイ済み Worker の URL と固定パスワードを入力します。AI 処理・履歴保存には既存の Worker とデータベースを使います。
+
+`server` で以下のシークレットを登録して、既存の手順で Worker をデプロイします。
+
+```sh
+npx wrangler secret put ADMIN_AI_PASSWORD
+npx wrangler secret put ADMIN_AI_USER_ID
+```
+
+- `ADMIN_AI_PASSWORD` にはパスワードマネージャーで生成した十分に長い ASCII パスワードを設定します。
+- `ADMIN_AI_USER_ID` には TiDB の `user_id` 型に適合し、既存アカウントと重複しない管理者 AI 専用の固定 ID を設定します。履歴とシステムプロンプトはこの ID に紐づきます。
+- 管理者用の `/api/admin-ai` ではアプリの AI 利用回数制限と機能別の停止設定を適用しません。全体停止、IP BAN、リクエストサイズ、外部 API の上限や料金は引き続き適用されます。
