@@ -67,7 +67,7 @@ Workers の公開 URL で `POST /api/secure` に `{"action":"check-ip"}` を送�
 
 デプロイ済み Worker の `/admin-ai` を開き、固定パスワードを入力します。Worker がルートの `index.html` を配信します。AI 処理・履歴保存には既存の Worker とデータベースを使います。
 
-`index.html` をローカルファイルとして開く場合は、初回に Worker の公開 URL と固定パスワードを入力します。接続できると URL をブラウザーに保存し、以降はパスワードでログインできます。「接続先を変更」から URL を更新できます。
+`index.html` はローカルファイルとしても開けます。接続先は指定の公開 Worker に固定されており、固定パスワードだけを入力します。
 
 `server` で以下のシークレットを登録して、既存の手順で Worker をデプロイします。
 
@@ -79,3 +79,7 @@ npx wrangler secret put ADMIN_AI_USER_ID
 - `ADMIN_AI_PASSWORD` にはパスワードマネージャーで生成した十分に長い ASCII パスワードを設定します。
 - `ADMIN_AI_USER_ID` には TiDB の `user_id` 型に適合し、既存アカウントと重複しない管理者 AI 専用の固定 ID を設定します。履歴とシステムプロンプトはこの ID に紐づきます。
 - 管理者用の `/api/admin-ai` ではアプリの AI 利用回数制限と機能別の停止設定を適用しません。全体停止、IP BAN、リクエストサイズ、外部 API の上限や料金は引き続き適用されます。
+# プロフィールの同一IPアカウント表示
+
+Supabase の SQL Editor で [同一IPアカウント照合用 SQL](supabase/profile-same-ip.sql) を適用し、更新した Worker とフロントエンドを公開します。管理者と開発者がプロフィールを開くと、端末ごとの最終ログイン時のIPハッシュが一致する他のアカウントを最大50件表示します。IPハッシュが保存されていないアカウントは、対象の端末でログインした後に照合対象になります。
+

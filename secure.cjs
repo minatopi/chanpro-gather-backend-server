@@ -197,18 +197,30 @@ async function sameNetworkDevices(db, viewerId, targetId, ip, ipHash) {
   }
 }
 
+async function profileSameIpAccounts(db, targetId) {
+  try {
+    const { data, error } = await db.rpc("gather_profile_same_ip_accounts", { p_target_id: targetId });
+    if (error) throw error;
+    return { accounts: data.slice(0, 50), truncated: data.length > 50 };
+  } catch (error) {
+    console.warn("Profile same-IP lookup failed:", error.code);
+    return null;
+  }
+}
+
 async function readProfile(db, user, admin, targetId, ip, ipHash) {
   const visible = query => user.verified || admin
     ? query
     : query.or("is_limited.is.null,is_limited.eq.false");
-  const [profileResultRow, followerCount, followingCount, postResult, repostResult, followResult, networkDevices] = await Promise.all([
+  const [profileResultRow, followerCount, followingCount, postResult, repostResult, followResult, networkDevices, sameIpAccounts] = await Promise.all([
     db.from("users").select(PROFILE_USER_COLUMNS).eq("id", targetId).maybeSingle(),
     db.from("follows").select("following_id", { count: "exact", head: true }).eq("following_id", targetId),
     db.from("follows").select("follower_id", { count: "exact", head: true }).eq("follower_id", targetId),
     visible(db.from("posts").select(PROFILE_POST_COLUMNS, { count: "exact" }).eq("user_id", targetId)).order("created_at", { ascending: false }).limit(500),
     db.from("reposts").select("post_id,created_at").eq("user_id", targetId).order("created_at", { ascending: false }).limit(500),
     String(user.id) === targetId ? { data: [] } : db.from("follows").select("follower_id").eq("follower_id", user.id).eq("following_id", targetId).limit(1),
-    sameNetworkDevices(db, user.id, targetId, ip, ipHash)
+    sameNetworkDevices(db, user.id, targetId, ip, ipHash),
+    admin ? profileSameIpAccounts(db, targetId) : undefined
   ]);
   const profile = profileResult(profileResultRow);
   if (!profile) return { ok: true, profile: null };
@@ -236,7 +248,7 @@ async function readProfile(db, user, admin, targetId, ip, ipHash) {
   const replyCounts = new Map();
   for (const { post_id } of replies) replyCounts.set(post_id, (replyCounts.get(post_id) || 0) + 1);
   return {
-    ok: true, profile, posts, reposts, networkDevices, repostPosts: allPosts.filter(post => repostPostIds.has(String(post.id))),
+    ok: true, profile, posts, reposts, networkDevices, sameIpAccounts, repostPosts: allPosts.filter(post => repostPostIds.has(String(post.id))),
     users: [profile, ...users], meta: { likes, replyCounts: [...replyCounts], reposts: repostMeta, bookmarks, pollVotes },
     followers: followerCount.count, followingCount: followingCount.count, postCount: postResult.count, following
   };
