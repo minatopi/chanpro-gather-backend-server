@@ -81,7 +81,7 @@ npx wrangler secret put ADMIN_AI_USER_ID
 - 管理者用の `/api/admin-ai` ではアプリの AI 利用回数制限と機能別の停止設定を適用しません。全体停止、IP BAN、リクエストサイズ、外部 API の上限や料金は引き続き適用されます。
 # プロフィールの同一IPアカウント表示
 
-Supabase の SQL Editor で [同一IPアカウント照合用 SQL](supabase/profile-same-ip.sql) を適用します。ログインしたユーザーがプロフィールを開くと、端末ごとの最終ログイン時のIPハッシュが一致する他のアカウントを最大50件表示します。IPハッシュが保存されていないアカウントは、対象の端末でログインした後に照合対象になります。
+Supabase の SQL Editor で [ip_list を使った同一IPアカウント照合用 SQL](supabase/profile-ip-list.sql) を適用します。ログインしたユーザーがプロフィールを開くと、`users.ip_list` に共通のIPがある他のアカウントを最大50件表示します。照合APIはアカウントID、ユーザー名、アイコンURLを返します。
 
 ## ステータスとスタンプの公開
 
