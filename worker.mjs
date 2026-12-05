@@ -5,7 +5,6 @@ import submissionJobs from './submission-jobs.cjs';
 import serviceStatus from './service-status.cjs';
 import { createClient } from '@supabase/supabase-js';
 import { createHash, timingSafeEqual } from 'node:crypto';
-import adminAiPage from '../index.html';
 
 const adminAiPath = '/api/admin-ai';
 const statusFeatures = [...secure.statusFeatures, ...ai.statusFeatures];
@@ -71,11 +70,6 @@ export default {
         console.error('Public API request failed:', error.message);
         return Response.json({ error: 'Service unavailable' }, { status: 503, headers });
       }
-    }
-    if (pathname === '/admin-ai' && request.method === 'GET') {
-      return new Response(adminAiPage, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
-      });
     }
     const route = routes.get(pathname);
     if (!route) return new Response('Not found', { status: 404 });
