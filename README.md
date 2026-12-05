@@ -83,6 +83,8 @@ npx wrangler secret put ADMIN_AI_USER_ID
 
 Supabase の SQL Editor で [ip_list を使った同一IPアカウント照合用 SQL](supabase/profile-ip-list.sql) を適用します。ログインしたユーザーがプロフィールを開くと、`users.ip_list` に共通のIPがある他のアカウントを最大50件表示します。照合APIはアカウントID、ユーザー名、アイコンURLを返します。
 
+続けて [プロフィールと検索の高速化用SQL](supabase/profile-search-performance.sql) を適用します。プロフィールの索引、表記ゆれに対応する検索、旧開発者メッセージ用テーブルの権限変更が含まれます。
+
 ## ステータスとスタンプの公開
 
 Worker とフロントエンドの公開前に D1 の `0004_service_status.sql` と `0005_image_uploads.sql` を適用します。`/api/status` は過去7日間の記録から機能ごとの最新の成功・サーバーエラーと管理設定を返します。稼働割合は毎分の稼働機能数を時間ごとに集計します。
