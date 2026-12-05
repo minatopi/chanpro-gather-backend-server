@@ -2,7 +2,7 @@
 
 const { createHash, createPrivateKey, createPublicKey, sign } = require('node:crypto');
 const { gifSamples } = require('./gif-samples.cjs');
-const embeddedImage = /\[DM_IMAGE\](https?:\/\/[^\s\[]+)\[\/DM_IMAGE\]|data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/=]+|https?:\/\/[^\s<>"'\]]+?\.(?:jpe?g|png|webp|gif|bmp)(?:[?#][^\s<>"'\]]*)?(?=$|[\s<>"'\]])/gi;
+const embeddedImage = /\[DM_IMAGE\](https?:\/\/[^\s\[]+)\[\/DM_IMAGE\]|data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/=]+|https:\/\/(?:i\.ibb\.co|i\.imgbb\.com)\/[^\s<>"'\]]+|https?:\/\/[^\s<>"'\]]+?\.(?:jpe?g|png|webp|gif|bmp)(?:[?#][^\s<>"'\]]*)?(?=$|[\s<>"'\]])/gi;
 
 function failure(message, status) {
   return Object.assign(new Error(message), { status, quiet: true });
@@ -30,21 +30,46 @@ async function classify(apiKey, input, expected) {
   }
 }
 
+function supportedGifHost(url) {
+  return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
+    (['i.ibb.co', 'i.imgbb.com', 'gifyu.com'].includes(url.hostname) ||
+      /^s[0-9]+\.gifyu\.com$/.test(url.hostname));
+}
+
+async function fetchGif(url) {
+  const signal = AbortSignal.timeout(8000);
+  for (let redirects = 0; redirects <= 3; redirects++) {
+    if (!supportedGifHost(url)) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
+    const response = await fetch(url, { redirect: 'manual', signal });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get('location');
+    await response.body?.cancel();
+    if (!location) break;
+    url = new URL(location, url);
+  }
+  throw failure('GIFを取得できませんでした', 503);
+}
+
 async function gifInputs(source) {
   let data;
   if (/^data:image\/gif;base64,/i.test(source)) {
     data = Buffer.from(source.split(',')[1], 'base64');
   } else {
     const url = new URL(source);
-    const hosted = url.protocol === 'https:' && !url.port && !url.username && !url.password &&
-      ['i.ibb.co', 'i.imgbb.com'].includes(url.hostname);
-    if (!/\.gif$/i.test(url.pathname)) return [source];
-    if (!hosted) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
+    const gifPath = /\.gif$/i.test(url.pathname);
+    if (!gifPath && (!supportedGifHost(url) || /\.(?:jpe?g|png|webp|bmp)$/i.test(url.pathname))) return [source];
     let response;
-    try { response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(8000) }); }
-    catch { throw failure('GIFを取得できませんでした', 503); }
+    try { response = await fetchGif(url); }
+    catch (error) {
+      if (error.status) throw error;
+      throw failure('GIFを取得できませんでした', 503);
+    }
     if (response.status === 404 || response.status === 410) throw failure('GIFが見つかりませんでした', 400);
     if (!response.ok || !response.body) throw failure('GIFを取得できませんでした', 503);
+    if (!gifPath && !/^image\/gif(?:;|$)/i.test(response.headers.get('content-type') || '')) {
+      await response.body.cancel();
+      return [source];
+    }
     const reader = response.body.getReader();
     const chunks = [];
     let size = 0;
@@ -63,22 +88,33 @@ async function gifInputs(source) {
     data = Buffer.concat(chunks);
   }
   try {
-    if (!/^GIF8[79]a$/.test(data.toString('ascii', 0, 6))) throw new Error('Invalid GIF');
+    if (!/^GIF8[79]a$/.test(data.toString('ascii', 0, 6))) throw failure('GIFのフレームを読み取れませんでした', 400);
     return gifSamples(data);
-  } catch {
-    throw failure('GIFのフレームを読み取れませんでした', 400);
+  } catch (error) {
+    if (error.status) throw error;
+    if (error.code === 'INVALID_GIF') throw failure('GIFのフレームを読み取れませんでした', 400);
+    console.warn('GIF processing failed:', error.message);
+    throw failure('GIFの審査を一時的に利用できません', 503);
   }
 }
 
 async function moderateImages(apiKey, images) {
-  await Promise.all(Array.from(images, async source => {
+  const results = await Promise.allSettled(Array.from(images, async source => {
     const samples = await gifInputs(source);
-    const results = await Promise.allSettled(samples.map(url =>
+    await requireModerationResults(samples.map(url =>
       classify(apiKey, [{ type: 'image_url', image_url: { url } }], 1)));
-    const failures = results.filter(result => result.status === 'rejected');
-    const rejected = failures.find(result => result.reason.status === 422) || failures[0];
-    if (rejected) throw rejected.reason;
   }));
+  checkModerationResults(results);
+}
+
+async function requireModerationResults(checks) {
+  checkModerationResults(await Promise.allSettled(checks));
+}
+
+function checkModerationResults(results) {
+  const failures = results.filter(result => result.status === 'rejected');
+  const rejected = failures.find(result => result.reason.status === 422) || failures[0];
+  if (rejected) throw rejected.reason;
 }
 
 async function moderateSubmission(texts, attachment, additionalImages = []) {
@@ -112,7 +148,7 @@ async function moderateSubmission(texts, attachment, additionalImages = []) {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) throw failure('コンテンツ審査を利用できません。', 503);
 
-  await Promise.all([
+  await requireModerationResults([
     chunks.length && classify(apiKey, chunks, chunks.length),
     images.size && moderateImages(apiKey, images)
   ]);

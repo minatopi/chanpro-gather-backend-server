@@ -3,20 +3,20 @@
 function gifSamples(bytes) {
   const { parseGIF, decompressFrame } = require('gifuct-js');
   const { PNG } = require('pngjs');
-  const gif = parseGIF(bytes);
+  const gif = parseGIF(Uint8Array.from(bytes).buffer);
   const { width, height, backgroundColorIndex } = gif.lsd;
   const frames = gif.frames.filter(frame => frame.image);
   if (!(width > 0 && height > 0) || width * height > 4_194_304 || !frames.length || frames.length > 450) {
-    throw new Error('GIF frame or dimensions limit exceeded');
+    throw Object.assign(new Error('GIF frame or dimensions limit exceeded'), { code: 'INVALID_GIF' });
   }
   let pixelCount = 0;
   for (const { image: { descriptor } } of frames) {
     if (!descriptor.width || !descriptor.height || descriptor.left + descriptor.width > width ||
-        descriptor.top + descriptor.height > height) throw new Error('Invalid GIF frame bounds');
+        descriptor.top + descriptor.height > height) throw Object.assign(new Error('Invalid GIF frame bounds'), { code: 'INVALID_GIF' });
     pixelCount += descriptor.width * descriptor.height;
   }
-  if (pixelCount > 16_000_000) throw new Error('GIF pixel limit exceeded');
-  const chosen = new Set([0, Math.floor(frames.length / 2), frames.length - 1]);
+  if (pixelCount > 48_000_000) throw Object.assign(new Error('GIF pixel limit exceeded'), { code: 'INVALID_GIF' });
+  const chosen = new Set(Array.from({ length: 5 }, (_, index) => Math.round((frames.length - 1) * index / 4)));
   const samples = [];
   let rgba = Buffer.alloc(width * height * 4);
   const background = gif.gct?.[backgroundColorIndex];
