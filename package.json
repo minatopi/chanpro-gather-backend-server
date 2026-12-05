@@ -8,7 +8,9 @@
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.90.0",
-    "@tidbcloud/serverless": "^0.3.0"
+    "@tidbcloud/serverless": "^0.3.0",
+    "gifuct-js": "^2.1.2",
+    "pngjs": "^7.0.0"
   },
   "devDependencies": {
     "wrangler": "^4.50.0"

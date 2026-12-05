@@ -67,6 +67,14 @@ async function review(db, job) {
   } catch (error) {
     if (error.status !== 422 && error.status !== 400) throw error;
   }
+  if (job.kind === 'profile') {
+    const field = job.context_id;
+    if (!['icon_url', 'cover_url'].includes(field)) throw new Error('Invalid profile moderation field');
+    const { error } = await db.from('users').update({ [field]: '' })
+      .eq('id', job.owner_id).eq(field, job.attachment);
+    if (error) throw error;
+    return 'removed';
+  }
   const [relation, ownerColumn] = targets[job.kind];
   const owner = job.kind === 'chat' ? 'id-' + job.owner_id : job.owner_id;
   let statement = db.from(relation).delete()

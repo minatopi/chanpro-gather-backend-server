@@ -1,4 +1,5 @@
 const { readAppSettings } = require('./read-cache.cjs');
+const week = 7 * 86400000;
 
 async function record(cache, feature, at, duration, failed) {
   if (!cache || !feature) return;
@@ -9,10 +10,10 @@ async function record(cache, feature, at, duration, failed) {
     .bind(feature, at, duration, Number(failed)).run();
 }
 
-async function current(cache, db, features) {
+async function current(cache, db, features, now = Date.now()) {
   const [settings, logs] = await Promise.all([
     readAppSettings(cache, db),
-    cache.prepare('SELECT * FROM feature_status').all()
+    cache.prepare('SELECT * FROM feature_status WHERE observed_at >= ?').bind(now - week).all()
   ]);
   const flags = new Map(settings.map(row => [row.key, row.value]));
   const latest = new Map(logs.results.map(row => [row.feature, row]));
@@ -32,7 +33,8 @@ async function snapshot(cache, db, features, scheduledTime) {
   await cache.batch([
     cache.prepare('INSERT OR IGNORE INTO status_history VALUES (?, ?, ?)')
       .bind(sampledAt, rows.filter(row => row.state === 'running').length, rows.length),
-    cache.prepare('DELETE FROM status_history WHERE sampled_at < ?').bind(sampledAt - 7 * 86400000)
+    cache.prepare('DELETE FROM status_history WHERE sampled_at < ?').bind(sampledAt - week),
+    cache.prepare('DELETE FROM feature_status WHERE observed_at < ?').bind(sampledAt - week)
   ]);
 }
 
@@ -40,9 +42,10 @@ async function report(cache, db, features) {
   const now = Date.now();
   const hour = 3600000;
   const end = Math.floor(now / hour) * hour;
-  const start = end - 23 * hour;
+  const hours = 7 * 24;
+  const start = end - (hours - 1) * hour;
   const [rows, samples] = await Promise.all([
-    current(cache, db, features),
+    current(cache, db, features, now),
     cache.prepare(`SELECT sampled_at / 3600000 AS bucket, SUM(running) AS running, SUM(total) AS total
       FROM status_history WHERE sampled_at BETWEEN ? AND ? GROUP BY bucket`).bind(start, now).all()
   ]);
@@ -50,10 +53,10 @@ async function report(cache, db, features) {
   return {
     updatedAt: now,
     features: rows,
-    history: Array.from({ length: 24 }, (_, i) => {
+    history: Array.from({ length: hours }, (_, i) => {
       const at = start + i * hour;
       const sample = buckets.get(at / hour);
-      return { at, ratio: sample?.total ? sample.running / sample.total : 1 };
+      return { at, running: sample?.running ?? 0, total: sample?.total ?? 0, ratio: sample?.total ? sample.running / sample.total : 1 };
     })
   };
 }

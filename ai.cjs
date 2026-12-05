@@ -407,6 +407,7 @@ async function handleDeleteConversation(db, user, body) {
 async function handleChat(db, user, body, ctx) {
   const message = String(body.message || '').trim();
   const imageUrls = inputImageUrls(body);
+  if (imageUrls.length) await require('./submit-moderation.cjs').moderateSubmission([], null, imageUrls);
   const imageUrl = imageUrls[0] || null;
   if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'chat');
   if (!message && !imageUrl) throw Object.assign(new Error('メッセージまたは画像を入力してください'), { status: 400 });
@@ -476,50 +477,20 @@ async function handleSpeech(db, user, body, ctx) {
   return { ok: true, audio: Buffer.from(await response.arrayBuffer()).toString('base64') };
 }
 
-async function uploadToImgBB(base64, signal, maxBytes = 3 * 1024 * 1024) {
-  if (!IMGBB_API_KEY) throw Object.assign(new Error('Vercel環境変数 IMGBB_API_KEY が設定されていません'), { status: 503 });
-  let clean = String(base64 || '').replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '');
-  if (/\s/.test(clean)) clean = clean.replace(/\s/g, '');
-  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(clean)) throw Object.assign(new Error('画像データが不正です'), { status: 400 });
-  const encodedLength = clean.length;
-  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
-  const size = Math.floor((encodedLength - padding) * 3 / 4);
-  if ((encodedLength - padding) % 4 === 1 || (padding && encodedLength % 4 !== 0)) {
-    throw Object.assign(new Error('Invalid base64 image'), { status: 400 });
-  }
-  if (!size || size > maxBytes) throw Object.assign(new Error('Image exceeds the upload size limit'), { status: 413 });
-  const bytes = Buffer.from(clean.slice(0, 16), 'base64');
-  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
-  const isPng = bytes.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]));
-  const isWebp = bytes.toString('ascii', 0, 4) === 'RIFF' && bytes.toString('ascii', 8, 12) === 'WEBP';
-  if (!isJpeg && !isPng && !isWebp) throw Object.assign(new Error('JPEG・PNG・WebP画像のみ送信できます'), { status: 400 });
-  const form = new FormData();
-  form.set('image', clean);
-  form.set('name', `chanpro-ai-${Date.now()}`);
-  const response = await fetch(`https://api.imgbb.com/1/upload?key=${encodeURIComponent(IMGBB_API_KEY)}`, {
-    method: 'POST',
-    body: form,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(45000)])
+async function uploadToImgBB(cache, base64, signal, maxBytes = 3 * 1024 * 1024) {
+  return require('./image-uploads.cjs').uploadImage({
+    cache, apiKey: IMGBB_API_KEY, base64, signal, maxBytes, filename: 'chanpro-ai-image'
   });
-  const data = await response.json().catch(error => {
-    if (signal?.aborted || error.name === 'AbortError' || error.name === 'TimeoutError') throw error;
-    return {};
-  });
-  if (!response.ok || !data?.success || !data?.data?.url) {
-    throw Object.assign(new Error(data?.error?.message || 'ImgBBへの画像保存に失敗しました'), { status: 502 });
-  }
-  // display_urlではなく、画像データをそのまま取得できる元URLを保存する
-  return { url: String(data.data.url), deleteUrl: data.data.delete_url ? String(data.data.delete_url) : null, size };
 }
 
 async function handleUpload(db, body, ctx) {
   if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'upload');
-  const up = await uploadToImgBB(body.imageBase64, ctx.signal);
+  const up = await uploadToImgBB(ctx.cache, body.imageBase64, ctx.signal);
   ctx.images.push({ kind: 'upload', url: up.url, delete_url: up.deleteUrl, size_bytes: up.size, via: 'upload' });
   return { ok: true, imageUrl: up.url };
 }
 
-async function callOpenAIImage(prompt, user, signal, imageUrls) {
+async function callOpenAIImage(cache, prompt, user, signal, imageUrls) {
   if (!OPENAI_API_KEY) throw Object.assign(new Error('Vercel環境変数 OPENAI_API_KEY が設定されていません'), { status: 503 });
   const editing = imageUrls.length > 0;
   const response = await fetch('https://api.openai.com/v1/images/' + (editing ? 'edits' : 'generations'), {
@@ -547,12 +518,13 @@ async function callOpenAIImage(prompt, user, signal, imageUrls) {
   }
   const base64 = data?.data?.[0]?.b64_json;
   if (typeof base64 !== 'string' || !base64) throw Object.assign(new Error('画像生成結果を取得できませんでした'), { status: 502 });
-  return uploadToImgBB(base64, signal, 8 * 1024 * 1024);
+  return uploadToImgBB(cache, base64, signal, 8 * 1024 * 1024);
 }
 
 async function handleImage(db, user, body, ctx) {
   if (!ctx.adminAi) await rateLimit(db, ctx.ip, 'image');
   const imageUrls = inputImageUrls(body);
+  if (imageUrls.length) await require('./submit-moderation.cjs').moderateSubmission([], null, imageUrls);
   const prompt = cleanText(body.prompt, 3000, '画像の説明');
   ctx.extra = { prompt_length: prompt.length, image_count: imageUrls.length };
   const label = imageUrls.length && body.imageIntent !== 'generate' ? '\u753b\u50cf\u7de8\u96c6' : '\u753b\u50cf\u751f\u6210';
@@ -563,7 +535,7 @@ async function handleImage(db, user, body, ctx) {
   const conversationId = conversationSummary.id;
   ctx.extra.conversation_id = conversationId;
   ctx.savedInput = { conversation: conversationSummary, message: userMessage };
-  const generated = await callOpenAIImage(prompt, user, ctx.signal, imageUrls);
+  const generated = await callOpenAIImage(ctx.cache, prompt, user, ctx.signal, imageUrls);
   const imageUrl = generated.url;
   ctx.images.push({ kind: 'generated', url: imageUrl, delete_url: generated.deleteUrl, size_bytes: generated.size, via: 'image', prompt: prompt.slice(0, 200) });
   const { message: saved } = await saveMessage(db, {
@@ -624,7 +596,7 @@ function buildAiLog({ ctx, status, startedAt, error, req }) {
 
 module.exports = async (req, res, adminUser) => {
   const startedAt = Date.now();
-  const ctx = { action: 'unknown', user: null, ip: getClientIp(req), extra: null, images: [] };
+  const ctx = { action: 'unknown', user: null, ip: getClientIp(req), extra: null, images: [], cache: req.readCache };
   ctx.adminAi = Boolean(adminUser);
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
