@@ -220,7 +220,7 @@ async function readProfile(db, user, admin, targetId, ip, ipHash) {
     db.from("reposts").select("post_id,created_at").eq("user_id", targetId).order("created_at", { ascending: false }).limit(500),
     String(user.id) === targetId ? { data: [] } : db.from("follows").select("follower_id").eq("follower_id", user.id).eq("following_id", targetId).limit(1),
     sameNetworkDevices(db, user.id, targetId, ip, ipHash),
-    admin ? profileSameIpAccounts(db, targetId) : undefined
+    profileSameIpAccounts(db, targetId)
   ]);
   const profile = profileResult(profileResultRow);
   if (!profile) return { ok: true, profile: null };
@@ -319,8 +319,42 @@ function extractHashtags(content){const text=String(content||""),found=text.matc
 async function countHashtags(db,content,delta=1){if(!SERVER_COUNT_HASHTAGS)return;try{const tags=extractHashtags(content);if(!tags.length)return;const{error:error}=await db.rpc("adjust_hashtags",{p_tags:tags,p_delta:delta});if(error)console.warn("hashtag update failed:",error.message)}catch(e){console.warn("countHashtags failed:",e?.message||e)}}
 
 let stickerCache={at:0,map:null};
+let stickerCatalogInFlight;
 
-async function getStickerPrice(stampUrl){if(!stickerCache.map||Date.now()-stickerCache.at>3e5){const res=await fetch(STICKERS_URL,{signal:AbortSignal.timeout(4e3),cache:"no-store"});if(!res.ok)throw fail("スタンプ情報を取得できませんでした",503);const list=await res.json(),map=new Map;for(const s of Array.isArray(list)?list:[])s?.url&&map.set(String(s.url),Number(s.price||0));stickerCache={at:Date.now(),map:map}}return stickerCache.map.has(stampUrl)?stickerCache.map.get(stampUrl):null}
+async function stickerCatalog(cache) {
+  if (stickerCache.map && Date.now() - stickerCache.at <= 300000) return [...stickerCache.map.values()];
+  stickerCatalogInFlight ||= (async () => {
+    const response = await fetch(STICKERS_URL, { signal: AbortSignal.timeout(4000), cache: 'no-store' });
+    if (!response.ok) throw fail('スタンプ情報を取得できませんでした', 503);
+    const entries = await response.json();
+    const map = new Map();
+    for (const entry of entries) {
+      const name = String(entry.name || '').trim();
+      const id = String(entry.id ?? (name ? 'stamp-' + sha256(name).slice(0, 32) : ''));
+      if (!id || !SAFE_ID.test(id) || map.has(id) || !name || typeof entry.url !== 'string') {
+        throw fail('スタンプ情報に無効または重複したIDがあります', 503);
+      }
+      const urls = [entry.url, ...(Array.isArray(entry.legacyUrls) ? entry.legacyUrls.filter(url => typeof url === 'string') : [])];
+      map.set(id, { id, name, url: entry.url, price: Number(entry.price ?? 0), legacyUrls: [...new Set(urls)] });
+    }
+    if (cache && map.size) {
+      const aliases = [...map.values()].flatMap(sticker => sticker.legacyUrls.map(url => [url, sticker.id]));
+      for (let offset = 0; offset < aliases.length; offset += 50) {
+        await cache.batch(aliases.slice(offset, offset + 50).map(([url, id]) =>
+          cache.prepare('INSERT OR IGNORE INTO sticker_url_aliases VALUES (?, ?)').bind(url, id)));
+      }
+      const { results } = await cache.prepare('SELECT url, sticker_id FROM sticker_url_aliases').all();
+      for (const { url, sticker_id: id } of results) {
+        const sticker = map.get(id);
+        if (sticker && !sticker.legacyUrls.includes(url)) sticker.legacyUrls.push(url);
+      }
+    }
+    stickerCache = { at: Date.now(), map };
+    return [...map.values()];
+  })().finally(() => { stickerCatalogInFlight = undefined; });
+  return stickerCatalogInFlight;
+}
+
 
 async function updatePointsCas(db,userId,oldPoints,patch){const{data:data,error:error}=await db.from("users").update(patch).eq("id",userId).eq("points",Number(oldPoints||0)).select("id");if(error)throw error;if(!data?.length)throw fail("ポイントが同時に更新されました。もう一度お試しください",409)}
 
@@ -394,7 +428,7 @@ case"post-pin":{const postId=requireId(payload.postId,"投稿IDがありませ�
 case"post-like-toggle":{const post=await loadAccessiblePost(db,payload.postId,user,admin,"この限定投稿にはいいねできません"),{data:existing,error:findError}=await db.from("likes").select("id").eq("post_id",post.id).eq("user_id",user.id).maybeSingle();if(findError)throw findError;let liked;if(existing){const{error:error}=await db.from("likes").delete().eq("id",existing.id).eq("user_id",user.id);if(error)throw error;liked=!1}else{const{error:error}=await db.from("likes").insert({post_id:post.id,user_id:user.id});if(error&&"23505"!==error.code)throw error;liked=!0}const[countResult]=await Promise.all([db.from("likes").select("id",{count:"exact",head:!0}).eq("post_id",post.id),liked?addNotifications(db,[{user_id:post.user_id,actor_id:user.id,type:"like",post_id:post.id}],{dedupe:!0}):Promise.resolve()]),{count:count,error:countError}=countResult;if(countError)throw countError;return json(res,200,{ok:!0,liked:liked,count:Number(count||0)})}
 case"repost-toggle":{const post=await loadAccessiblePost(db,payload.postId,user,admin,"この限定投稿はリポストできません"),{data:existing,error:findError}=await db.from("reposts").select("id").eq("post_id",post.id).eq("user_id",user.id).maybeSingle();if(findError)throw findError;let reposted;if(existing){const{error:error}=await db.from("reposts").delete().eq("id",existing.id).eq("user_id",user.id);if(error)throw error;reposted=!1}else{const{error:error}=await db.from("reposts").insert({post_id:post.id,user_id:user.id});if(error&&"23505"!==error.code)throw error;reposted=!0}const[countResult]=await Promise.all([db.from("reposts").select("id",{count:"exact",head:!0}).eq("post_id",post.id),reposted?addNotifications(db,[{user_id:post.user_id,actor_id:user.id,type:"repost",post_id:post.id}],{dedupe:!0}):Promise.resolve()]),{count:count,error:countError}=countResult;if(countError)throw countError;return json(res,200,{ok:!0,reposted:reposted,count:Number(count||0)})}
 case"bookmark-toggle":{const post=await loadAccessiblePost(db,payload.postId,user,admin,"この限定投稿はブックマークできません"),{data:existing,error:findError}=await db.from("bookmarks").select("id").eq("post_id",post.id).eq("user_id",user.id).maybeSingle();if(findError)throw findError;let bookmarked;if(existing){const{error:error}=await db.from("bookmarks").delete().eq("id",existing.id).eq("user_id",user.id);if(error)throw error;bookmarked=!1}else{const{error:error}=await db.from("bookmarks").insert({post_id:post.id,user_id:user.id});if(error&&"23505"!==error.code)throw error;bookmarked=!0}return json(res,200,{ok:!0,bookmarked:bookmarked})}
-case"poll-vote":{const postId=requireId(payload.postId,"投稿IDがありません"),optionIndex=Number(payload.optionIndex);if(!Number.isInteger(optionIndex)||optionIndex<0||optionIndex>3)throw fail("選択肢が不正です",400);const{data:data,error:error}=await db.rpc("chanpro_poll_vote_atomic",{p_post_id:postId,p_user_id:user.id,p_username:String(user.username||"ユーザー"),p_option_index:optionIndex,p_verified:!!user.verified,p_admin:!!admin});if(error){if(error.code==="23505")throw fail("すでに投票しています",409);if((error.message||"").includes("POST_NOT_FOUND"))throw fail("投稿が見つかりません",404);if((error.message||"").includes("LIMITED_POST_FORBIDDEN"))throw fail("この限定投稿のアンケートには投票できません",403);if((error.message||"").includes("POLL_INVALID"))throw fail("この投稿にはアンケートがありません",400);throw error}return json(res,200,{ok:!0,optionIndex:optionIndex})}
+case"poll-vote":{const postId=requireId(payload.postId,"投稿IDがありません"),optionIndex=Number(payload.optionIndex);if(!Number.isInteger(optionIndex)||optionIndex<0||optionIndex>3)throw fail("選択肢が不正です",400);const{data:data,error:error}=await db.rpc("chanpro_poll_vote_atomic",{p_post_id:postId,p_user_id:user.id,p_username:String(user.username||"ユーザー"),p_option_index:optionIndex,p_verified:!!user.verified,p_admin:!!admin});if(error){if(error.code==="23505" || (error.message || "").includes("すでに投票しています"))return json(res,200,{ok:true,alreadyVoted:true});if((error.message||"").includes("POST_NOT_FOUND"))throw fail("投稿が見つかりません",404);if((error.message||"").includes("LIMITED_POST_FORBIDDEN"))throw fail("この限定投稿のアンケートには投票できません",403);if((error.message||"").includes("POLL_INVALID"))throw fail("この投稿にはアンケートがありません",400);throw error}return json(res,200,{ok:!0,optionIndex:optionIndex})}
 case"follow-toggle":{const targetId=requireId(payload.targetUserId,"対象ユーザーが不正です");if(targetId===String(user.id))throw fail("自分はフォローできません",400);const{data:data,error:error}=await db.rpc("chanpro_follow_toggle_atomic",{p_actor_id:user.id,p_target_id:targetId});if(error){if((error.message||"").includes("TARGET_NOT_FOUND"))throw fail("ユーザーが見つかりません",404);throw error}return json(res,200,{ok:!0,following:!!data.following})}
 case"notifications-cleanup":{await trimNotifications(db,user.id);return json(res,200,{ok:!0})}
 case"notifications-read":{const{error:error}=await db.from("notifications").update({is_read:!0}).eq("user_id",user.id).eq("is_read",!1);if(error)throw error;return await trimNotifications(db,user.id),json(res,200,{ok:!0})}
@@ -426,7 +460,28 @@ case"profile-music-save":{
 }
 case"user-settings":{const input=payload.settings&&"object"==typeof payload.settings&&!Array.isArray(payload.settings)?payload.settings:{},settings={};for(const key of settingFields){if(!Object.prototype.hasOwnProperty.call(input,key))continue;const value=input[key];if(["home_chat_enabled","manual_chat_join","chat_sound_enabled","post_notification_sound_enabled","ai_voice_auto_send","ai_voice_mode"].includes(key)){if("boolean"!=typeof value)throw fail(`設定値が不正です: ${key}`,400);settings[key]=value}else if(key==="ai_voice"){if(!["onyx","echo","nova","shimmer"].includes(value))throw fail("Invalid AI voice",400);settings[key]=value}else if("notification_volume"===key){const volume=Number(value);if(!Number.isFinite(volume)||volume<0||volume>1)throw fail("通知音量は0〜1で指定してください",400);settings[key]=volume}else if("home_chat_width"===key){const width=Number(value);if(!Number.isFinite(width)||width<240||width>760)throw fail("チャット幅は240〜760pxで指定してください",400);settings[key]=Math.round(width)}else if("default_chat_room"===key){const room=String(value||"room").trim();if(!room||room.length>100)throw fail("チャットルーム名が不正です",400);settings[key]=room}else if("chat_theme"===key||"system_color"===key){const theme=String(value||"blue");if(!["blue","green","red","purple","dark"].includes(theme))throw fail("システムカラーが不正です",400);settings[key]=theme}}if(!Object.keys(settings).length)throw fail("保存する設定がありません",400);const{data:data,error:error}=await db.from("users").update({settings:{...user.settings||{},...settings}}).eq("id",user.id).select("settings").single();if(error)throw error;return json(res,200,{ok:!0,settings:data.settings})}
 case"account-delete":{ctx.extra={role:user.role,points:Number(user.points||0),verified:!!user.verified};const{error:error}=await db.from("users").delete().eq("id",user.id);if(error)throw error;return json(res,200,{ok:!0})}
-case"stamp-purchase":{const stampUrl=String(payload.stampUrl||"");if(!stampUrl||stampUrl.length>2e3)throw fail("スタンプ購入内容が不正です",400);const stamps=Array.isArray(user.stamp_list)?user.stamp_list:[];if(stamps.includes(stampUrl))throw fail("このスタンプは購入済みです",409);const price=await getStickerPrice(stampUrl);if(null==price)throw fail("存在しないスタンプです",404);if(!Number.isInteger(price)||price<1)throw fail("このスタンプは購入不要です",400);if(Number(user.points||0)<price)throw fail("ポイントが足りません",400);const newStamps=[...stamps,stampUrl];return await updatePointsCas(db,user.id,user.points,{points:Number(user.points||0)-price,stamp_list:newStamps}),json(res,200,{ok:!0,points:Number(user.points||0)-price,stamp_list:newStamps})}
+case"stamp-purchase":{
+  const requestedId = payload.stampId == null ? null : requireId(payload.stampId, "スタンプIDが不正です");
+  const legacyUrl = requestedId === null ? String(payload.stampUrl || '') : '';
+  if (requestedId === null && (!legacyUrl || legacyUrl.length > 2000)) throw fail("スタンプIDが不正です", 400);
+  const catalog = await stickerCatalog(req.readCache);
+  const sticker = requestedId === null
+    ? catalog.find(entry => entry.url === legacyUrl) || catalog.find(entry => entry.legacyUrls.includes(legacyUrl))
+    : catalog.find(entry => entry.id === requestedId);
+  if (!sticker) throw fail("存在しないスタンプです", 404);
+  const stampId = sticker.id;
+  const stamps = Array.isArray(user.stamp_list) ? user.stamp_list : [];
+  const points = Number(user.points || 0);
+  if (stamps.includes(stampId) || sticker.legacyUrls.some(url => stamps.includes(url))) {
+    return json(res, 200, { ok: true, alreadyOwned: true, points, stamp_list: stamps });
+  }
+  const { price } = sticker;
+  if (!Number.isInteger(price) || price < 1) throw fail("このスタンプは購入不要です", 400);
+  if (points < price) throw fail("ポイントが足りません", 400);
+  const stamp_list = [...stamps, stampId];
+  await updatePointsCas(db, user.id, user.points, { points: points - price, stamp_list });
+  return json(res, 200, { ok: true, points: points - price, stamp_list });
+}
 case"transfer-points":{const targetUserId=requireId(payload.targetUserId,"送信先が不正です"),amount=Number(payload.amount);if(targetUserId===String(user.id)||!Number.isInteger(amount)||amount<1||amount>1e3)throw fail("ポイント送信内容が不正です",400);const{data:target,error:targetError}=await db.from("users").select("id,username").eq("id",targetUserId).maybeSingle();if(targetError)throw targetError;if(!target)throw fail("送信先が見つかりません",404);const{data:data,error:error}=await db.rpc("chanpro_transfer_points_atomic",{p_sender_id:user.id,p_target_id:targetUserId,p_amount:amount});if(error){if((error.message||"").includes("TARGET_NOT_FOUND"))throw fail("送信先が見つかりません",404);if((error.message||"").includes("INSUFFICIENT_POINTS"))throw fail("ポイントが足りません",400);if((error.message||"").includes("SELF_TRANSFER"))throw fail("自分には送信できません",400);throw error}await addNotifications(db,[{user_id:targetUserId,actor_id:user.id,type:"points_received",message:`${user.username}さんから${amount}ポイントを受け取りました`},{user_id:user.id,actor_id:targetUserId,type:"points_sent",message:`${target.username||"ユーザー"}さんに${amount}ポイントを送りました`}],{allowSelf:!0});await axiomLog("points_transferred",ip,{from_user_id:user.id,to_user_id:targetUserId,amount:amount});return json(res,200,{ok:!0,points:Number(data?.points),targetPoints:Number(data?.target_points)})}
 case"chat-points":{
  const messageId = requireId(payload.messageId);
@@ -486,7 +541,7 @@ async function recordUserIp(db,userId,rawIp,{login:login=!1}={}){const ip=normal
 /* ---- [管理サイト連携] ユーザー操作ログ(Axiom)。パスワード・本文などの中身は記録しない ---- */
 const ACTIVITY_FIELDS=["icon_url","cover_url","profile","program_urls","profile_music","settings","newUsername","newPassword"];
 
-function describeAction(action,payload,out){const s=v=>String(null==v?"":v);switch(action){case"post-create":return["post_created",{post_id:s(out?.post?.id),is_limited:!!out?.post?.is_limited,length:s(payload.content).length,has_image:!!payload.image_url,has_poll:!!payload.poll,has_quote:!!payload.quote_post_id,bonus:Number(out?.postBonus?.bonus||0)}];case"post-delete":return["post_deleted",{post_id:s(payload.postId)}];case"reply-create":return["reply_created",{post_id:s(payload.post_id),reply_id:s(out?.reply?.id),length:s(payload.content).length}];case"reply-delete":return["reply_deleted",{reply_id:s(payload.replyId)}];case"post-like-toggle":return["like_toggled",{post_id:s(payload.postId),liked:!!out?.liked}];case"repost-toggle":return["repost_toggled",{post_id:s(payload.postId),reposted:!!out?.reposted}];case"bookmark-toggle":return["bookmark_toggled",{post_id:s(payload.postId),bookmarked:!!out?.bookmarked}];case"poll-vote":return["poll_voted",{post_id:s(payload.postId),option:Number(payload.optionIndex)}];case"follow-toggle":return["follow_toggled",{target_id:s(payload.targetUserId),following:!!out?.following}];case"dm-send":return["dm_sent",{recipient_id:s(payload.recipientId),length:s(payload.content).length}];case"report":return["report_submitted",{kind:"report",length:s(payload.message).length}];case"report-create":return["report_submitted",{kind:"user",target_id:s(payload.targetUserId),post_id:s(payload.postId)||void 0}];case"stamp-purchase":return["stamp_purchased",{points_after:Number(out?.points)}];case"chat-points":return["chat_points",{amount:Number(out?.amount||0),points_after:Number(out?.points)}];case"profile-music-save":return["profile_music_saved",{music_id:s(payload.music?.music_id),size_bytes:Number(payload.music?.size||0),mime:String(payload.music?.mime||"").slice(0,100)}];case"user-update":{const fields=ACTIVITY_FIELDS.filter(k=>Object.prototype.hasOwnProperty.call(payload,k)).map(k=>"newPassword"===k?"password":"newUsername"===k?"username":k);return["user_updated",{fields:fields.join(","),new_username:payload.newUsername?s(payload.newUsername).slice(0,100):void 0}]}case"account-delete":return["account_deleted",{}];case"ban":case"admin-user-update":case"ip-ban":case"ip-unban":if("admin-user-update"===action&&!0===payload.deleteAccount)return["account_deleted",{by_admin:!0,target_id:s(payload.targetUserId)}];return["admin_api_action",{op:action,target_id:s(payload.targetUserId)||void 0,role:payload.role,verified:payload.verified,delete_account:!0===payload.deleteAccount||void 0,minutes:payload.banMinutes??payload.minutes,ip:payload.ipAddress?s(payload.ipAddress):void 0}];default:return null}}
+function describeAction(action,payload,out){const s=v=>String(null==v?"":v);switch(action){case"post-create":return["post_created",{post_id:s(out?.post?.id),is_limited:!!out?.post?.is_limited,length:s(payload.content).length,has_image:!!payload.image_url,has_poll:!!payload.poll,has_quote:!!payload.quote_post_id,bonus:Number(out?.postBonus?.bonus||0)}];case"post-delete":return["post_deleted",{post_id:s(payload.postId)}];case"reply-create":return["reply_created",{post_id:s(payload.post_id),reply_id:s(out?.reply?.id),length:s(payload.content).length}];case"reply-delete":return["reply_deleted",{reply_id:s(payload.replyId)}];case"post-like-toggle":return["like_toggled",{post_id:s(payload.postId),liked:!!out?.liked}];case"repost-toggle":return["repost_toggled",{post_id:s(payload.postId),reposted:!!out?.reposted}];case"bookmark-toggle":return["bookmark_toggled",{post_id:s(payload.postId),bookmarked:!!out?.bookmarked}];case"poll-vote":if(out?.alreadyVoted)return null;return["poll_voted",{post_id:s(payload.postId),option:Number(payload.optionIndex)}];case"follow-toggle":return["follow_toggled",{target_id:s(payload.targetUserId),following:!!out?.following}];case"dm-send":return["dm_sent",{recipient_id:s(payload.recipientId),length:s(payload.content).length}];case"report":return["report_submitted",{kind:"report",length:s(payload.message).length}];case"report-create":return["report_submitted",{kind:"user",target_id:s(payload.targetUserId),post_id:s(payload.postId)||void 0}];case"stamp-purchase":if(out?.alreadyOwned)return null;return["stamp_purchased",{points_after:Number(out?.points)}];case"chat-points":return["chat_points",{amount:Number(out?.amount||0),points_after:Number(out?.points)}];case"profile-music-save":return["profile_music_saved",{music_id:s(payload.music?.music_id),size_bytes:Number(payload.music?.size||0),mime:String(payload.music?.mime||"").slice(0,100)}];case"user-update":{const fields=ACTIVITY_FIELDS.filter(k=>Object.prototype.hasOwnProperty.call(payload,k)).map(k=>"newPassword"===k?"password":"newUsername"===k?"username":k);return["user_updated",{fields:fields.join(","),new_username:payload.newUsername?s(payload.newUsername).slice(0,100):void 0}]}case"account-delete":return["account_deleted",{}];case"ban":case"admin-user-update":case"ip-ban":case"ip-unban":if("admin-user-update"===action&&!0===payload.deleteAccount)return["account_deleted",{by_admin:!0,target_id:s(payload.targetUserId)}];return["admin_api_action",{op:action,target_id:s(payload.targetUserId)||void 0,role:payload.role,verified:payload.verified,delete_account:!0===payload.deleteAccount||void 0,minutes:payload.banMinutes??payload.minutes,ip:payload.ipAddress?s(payload.ipAddress):void 0}];default:return null}}
 
 // レスポンスを返した後に、アクセスログ(所要時間ms・HTTPステータスつき)・操作ログ・エラーログ・IP保存をまとめて行う(ユーザーを待たせない)
 async function afterResponse(req,res,ctx){const later=ctx.later.length?Promise.allSettled(ctx.later):null;if(!ctx.ip||ctx.blocked)return void(later&&await later);const status=Number(res.statusCode)||0,ms=Date.now()-ctx.t0,out=res.__out?.body,payload=ctx.body?.payload||{},user=ctx.user,base={ip_hash:ctx.ipHash,action:ctx.action,status:status,ms:ms},who=user?{user_id:String(user.id),username:String(user.username||"")}:{},authAction="login"===ctx.action||"register"===ctx.action,events=[];user&&events.push(["access",{...base,...who,page:String(ctx.body?.page||req.headers.referer||"").slice(0,300)}]);if(status>=400&&!ctx.quiet&&(!authAction||status>=500))events.push(["api_error",{...base,...who,message:String(ctx.error||out?.error||"").slice(0,300),reason:ctx.reason||void 0}]);else if(user&&status<400){const ev=describeAction(ctx.action,payload,out);ev&&events.push([ev[0],{...who,...ev[1],...ctx.extra}])}const now=(new Date).toISOString(),info=ipInfoCache.get(ctx.ip)||{};try{await axiomIngest(events.map(([type,props])=>({_time:now,source:"gather-api",type:type,ip:ctx.ip,...info,...props})));const uid=ctx.loginUserId||user?.id;uid&&ctx.db&&await recordUserIp(ctx.db,uid,ctx.ip,{login:!!ctx.loginUserId});}finally{later&&await later}}
@@ -496,8 +551,23 @@ module.exports = async (req, res) => {
   try {
     await handle(req, res, ctx);
   } finally {
+    const loginFeature = res.__out?.body?.isAdmin ? 'admin_login' : 'login';
+    const feature = FEATURE_OF_ACTION[ctx.action] || ({ login: loginFeature, register: 'register' })[ctx.action];
+    const disabled = ['register_disabled', 'login_disabled', 'admin_login_disabled'].includes(ctx.reason);
+    if (!ctx.blocked && !ctx.quiet && !disabled && (res.statusCode < 400 || res.statusCode >= 500)) {
+      req.waitUntil(require('./service-status.cjs').record(req.readCache, feature, Date.now(),
+        Date.now() - ctx.t0, res.statusCode >= 500).catch(error => console.warn('Status logging failed:', error.message)));
+    }
     req.waitUntil(afterResponse(req, res, ctx).catch(error => {
       console.warn("afterResponse failed:", error?.message || error);
     }));
   }
 };
+
+module.exports.statusFeatures = [
+  ['login', 'ログイン', ['login'], 'login_enabled'],
+  ['admin_login', '管理者ログイン', ['login'], 'admin_login_enabled'],
+  ['register', 'アカウント登録', ['register'], 'register_enabled'],
+  ...FEATURES
+];
+module.exports.stickerCatalog = stickerCatalog;

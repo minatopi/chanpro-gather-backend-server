@@ -741,5 +741,11 @@ module.exports = async (req, res, adminUser) => {
     }
   }
   sendJson(res, status, payload);
+  if (!payload?.maintenance && !payload?.feature && (status < 400 || status >= 500)) {
+    req.waitUntil(require('./service-status.cjs').record(req.readCache, FEATURE_OF_ACTION[ctx.action], Date.now(),
+      Date.now() - startedAt, status >= 500).catch(error => console.warn('Status logging failed:', error.message)));
+  }
 };
+
+module.exports.statusFeatures = Object.entries(AI_FEATURES).map(([id, { label, actions }]) => [id, label, actions]);
 

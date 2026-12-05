@@ -2,11 +2,19 @@ import secure from './secure.cjs';
 import ai from './ai.cjs';
 import aiSettings from './ai-settings.cjs';
 import submissionJobs from './submission-jobs.cjs';
+import serviceStatus from './service-status.cjs';
 import { createClient } from '@supabase/supabase-js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import adminAiPage from '../index.html';
 
 const adminAiPath = '/api/admin-ai';
+const statusFeatures = [...secure.statusFeatures, ...ai.statusFeatures];
+
+function serviceDb(env) {
+  return createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
+    auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
+  });
+}
 
 const routes = new Map([
   ['/api/secure', { handler: secure, limit: 4 * 1024 ** 2 }],
@@ -41,9 +49,9 @@ export default {
   scheduled(event, env, ctx) {
     if (event.cron === '* * * * *') {
       ctx.waitUntil(aiSettings.backupPrompts(env.READ_CACHE, env));
-      ctx.waitUntil(submissionJobs.retryJobs(createClient(env.SUPABASE_URL, env.SUPABASE_SERVICE_ROLE_KEY, {
-        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false }
-      })));
+      const db = serviceDb(env);
+      ctx.waitUntil(submissionJobs.retryJobs(db));
+      ctx.waitUntil(serviceStatus.snapshot(env.READ_CACHE, db, statusFeatures, event.scheduledTime));
     } else {
       ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
         .bind(Date.now()).run());
@@ -52,6 +60,18 @@ export default {
 
   async fetch(request, env, ctx) {
     const pathname = new URL(request.url).pathname;
+    if (request.method === 'GET' && ['/api/status', '/api/stickers'].includes(pathname)) {
+      const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+      try {
+        const data = pathname === '/api/status'
+          ? await serviceStatus.report(env.READ_CACHE, serviceDb(env), statusFeatures)
+          : await secure.stickerCatalog(env.READ_CACHE);
+        return Response.json(data, { headers });
+      } catch (error) {
+        console.error('Public API request failed:', error.message);
+        return Response.json({ error: 'Service unavailable' }, { status: 503, headers });
+      }
+    }
     if (pathname === '/admin-ai' && request.method === 'GET') {
       return new Response(adminAiPage, {
         headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
