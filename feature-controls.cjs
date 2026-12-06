@@ -50,7 +50,7 @@ function controlGroups(features, aiFeatures) {
       controls: [
         ['feature_' + id, label + '（全体）'],
         ...actions.map(action => [actionSetting(action), actionLabels[action] || label]),
-        ...(id === 'stamp' ? [['feature_stamp_catalog', 'スタンプ一覧の表示'], ['feature_stamp_send', 'スタンプ送信']] : []),
+        ...(id === 'stamp' ? [['feature_stamp_catalog', '旧スタンプ一覧API'], ['feature_stamp_send', 'スタンプ送信']] : []),
         ...(id === 'poll' ? [['feature_poll_create', 'アンケート付き投稿']] : [])
       ]
     })),

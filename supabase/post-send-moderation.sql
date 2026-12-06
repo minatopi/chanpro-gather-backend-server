@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS public.chanpro_moderation_jobs (
   context_id text,
   texts jsonb NOT NULL,
   attachment text,
-  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','removed')),
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','removed','unreviewable')),
   next_attempt timestamptz NOT NULL DEFAULT now(),
   finished_at timestamptz
 );

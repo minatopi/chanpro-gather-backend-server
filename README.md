@@ -31,7 +31,7 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 
 ## 送信のモデレーションと投稿制限
 
-- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。投稿・返信・チャット・DM の添付画像とプロフィール画像は公開前に `omni-moderation-latest` で審査します。審査サービスに接続できない場合は再送が必要です。文章は送信後に審査し、通信エラーによる保留は Workers が毎分再試行します。
+- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。本文、添付画像、プロフィール画像は送信後に `omni-moderation-latest` で審査し、違反と判定された内容を削除します。通信エラーで保留になった審査は Workers が毎分再試行します。導入済みの環境では [審査対象外の状態を追加する SQL](supabase/moderation-unreviewable.sql) を適用してください。
 - 新規環境では [初期の投稿制限 SQL](supabase/post-rate-limit.sql) と [送信後審査の SQL](supabase/post-send-moderation.sql) を順に適用します。導入済みの環境は [投稿間隔を10秒にする SQL](supabase/post-cooldown-10s.sql) を適用します。連続投稿は投稿者単位で10秒間隔とし、早すぎるリクエストには残り秒数を返します。
 - チャットのリアルタイム配信はサーバーが署名し、新しい画面は署名を検証します。Workers と Vercel の両方を使う場合は同じ `SESSION_SECRET` を設定し、フロントエンドとバックエンドを合わせて更新してください。
 
@@ -91,7 +91,7 @@ Worker とフロントエンドの公開前に D1 の `0004_service_status.sql` 
 
 画像アップロードでは、保存された画像バイトの SHA-256 を使って URL を再利用します。対応ホストの GIF とアップロードした GIF は最大5フレームを審査します。対応外のホストの GIF はファイルとしてアップロードしてください。
 
-`STICKERS_URL` のカタログには、スタンプごとに重複しない固定の `id` を設定できます。従来のカタログで `id` が省略されている間は名前からIDを割り当てるため、名前を変更する場合は `/api/stickers` が返すIDをカタログに明記します。Worker が取得したURLはD1に保存します。Worker が記録する前に変更されたURLが購入履歴に残っている場合は、カタログの該当スタンプに `legacyUrls` として旧URLを設定します。
+`STICKERS_URL` のカタログには、スタンプごとに重複しない固定の `id` を設定できます。従来のカタログで `id` が省略されている間は名前からIDを割り当てるため、名前を変更する場合は `/api/stickers` が返すIDをカタログに明記します。Worker が取得したURLはD1に保存します。Worker が記録する前に変更されたURLが購入履歴に残っている場合は、カタログの該当スタンプに `legacyUrls` として旧URLを設定します。 ブラウザーの一覧は GitHub Pages の既定カタログを直接読み込みます。購入と送信時の検証には Worker の `STICKERS_URL` が使われるため、同じカタログを指定してください。
 
 
 管理者ダッシュボードの「機能設定」から、機能全体または API の操作ごとに有効・無効を設定できます。設定は Supabase の `app_settings` に保存されます。

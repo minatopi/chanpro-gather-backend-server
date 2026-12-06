@@ -40,7 +40,7 @@ function supportedImageHost(url) {
 async function fetchModerationImage(url) {
   const signal = AbortSignal.timeout(8000);
   for (let redirects = 0; redirects <= 3; redirects++) {
-    if (!supportedImageHost(url)) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
+    if (!supportedImageHost(url)) throw failure('審査対象外の配信元です', 400);
     const response = await fetch(url, {
       redirect: 'manual', signal, headers: { Accept: 'image/gif,image/png,image/jpeg,image/webp' }
     });
@@ -61,7 +61,7 @@ async function moderationImageInputs(source) {
     const url = new URL(source);
     const gifPath = /\.gif$/i.test(url.pathname);
     if (!supportedImageHost(url)) {
-      if (gifPath) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
+      if (gifPath) throw failure('審査対象外の配信元です', 400);
       return [source];
     }
     let response;
@@ -120,7 +120,8 @@ async function requireModerationResults(checks) {
 
 function checkModerationResults(results) {
   const failures = results.filter(result => result.status === 'rejected');
-  const rejected = failures.find(result => result.reason.status === 422) || failures[0];
+  const rejected = failures.find(result => result.reason?.status === 422) ||
+    failures.find(result => result.reason?.status !== 400) || failures[0];
   if (rejected) throw rejected.reason;
 }
 
@@ -159,12 +160,6 @@ function moderationKey() {
   if (!apiKey) throw failure('コンテンツ審査を利用できません。', 503);
 
   return apiKey;
-}
-
-async function reviewSubmissionMedia(texts, attachment) {
-  const { chunks, images } = submissionInputs(texts, attachment);
-  if (images.size) await moderateImages(moderationKey(), images);
-  return chunks;
 }
 
 async function moderateSubmission(texts, attachment) {
@@ -240,4 +235,4 @@ function moderatedBroadcast(roomName, message) {
   return { payload, signature: sign(null, Buffer.from(payload), getChatKeys().privateKey).toString('base64') };
 }
 
-module.exports = { moderateSubmission, reviewSubmissionMedia, reservePost, moderatedBroadcast, getChatKeys };
+module.exports = { moderateSubmission, reservePost, moderatedBroadcast, getChatKeys };

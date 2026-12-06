@@ -65,7 +65,8 @@ async function review(db, job) {
     await moderateSubmission(job.texts, job.attachment);
     return 'approved';
   } catch (error) {
-    if (error.status !== 422 && error.status !== 400) throw error;
+    if (error.status === 400) return 'unreviewable';
+    if (error.status !== 422) throw error;
   }
   if (job.kind === 'profile') {
     const field = job.context_id;
