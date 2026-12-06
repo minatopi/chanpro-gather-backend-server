@@ -30,6 +30,7 @@ const AI_FEATURES = {
   ai_image: { label: 'AI画像生成', actions: ['image'] },
   ai_upload: { label: 'AI用の画像送信', actions: ['upload'] }
 };
+const { actionSetting } = require('./feature-controls.cjs');
 const FEATURE_OF_ACTION = {};
 for (const [key, f] of Object.entries(AI_FEATURES)) for (const a of f.actions) FEATURE_OF_ACTION[a] = key;
 
@@ -654,7 +655,7 @@ module.exports = async (req, res, adminUser) => {
       }
     }
     const featureKey = FEATURE_OF_ACTION[ctx.action];
-    if (featureKey && !['admin', 'developer'].includes(ctx.user.role) && !isOn(settings, `feature_${featureKey}`)) {
+    if (featureKey && !['admin', 'developer'].includes(ctx.user.role) && (!isOn(settings, `feature_${featureKey}`) || !isOn(settings, actionSetting(ctx.action, 'ai_')))) {
       throw Object.assign(new Error(textSetting(settings, `feature_${featureKey}_message`, `現在、「${AI_FEATURES[featureKey].label}」機能を停止しています。しばらくしてからもう一度お試しください`)), { status: 503, code: 'feature_disabled', feature: featureKey });
     }
 

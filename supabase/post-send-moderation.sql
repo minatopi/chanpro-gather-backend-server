@@ -22,10 +22,8 @@ BEGIN
   IF state.blocked_until > checked_at THEN
     RETURN ceil(extract(epoch FROM state.blocked_until - checked_at))::integer;
   END IF;
-  IF state.last_post_at >= checked_at - interval '5 seconds' THEN
-    UPDATE public.chanpro_post_cooldowns SET blocked_until = checked_at + interval '10 minutes'
-      WHERE user_id = p_user_id;
-    RETURN 600;
+  IF state.last_post_at > checked_at - interval '10 seconds' THEN
+    RETURN ceil(extract(epoch FROM state.last_post_at + interval '10 seconds' - checked_at))::integer;
   END IF;
   UPDATE public.chanpro_post_cooldowns SET last_post_at = checked_at, blocked_until = NULL
     WHERE user_id = p_user_id;

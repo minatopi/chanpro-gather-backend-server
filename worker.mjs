@@ -3,6 +3,7 @@ import ai from './ai.cjs';
 import aiSettings from './ai-settings.cjs';
 import submissionJobs from './submission-jobs.cjs';
 import serviceStatus from './service-status.cjs';
+import readCache from './read-cache.cjs';
 import { createClient } from '@supabase/supabase-js';
 import { createHash, timingSafeEqual } from 'node:crypto';
 
@@ -62,6 +63,12 @@ export default {
     if (request.method === 'GET' && ['/api/status', '/api/stickers'].includes(pathname)) {
       const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
       try {
+        if (pathname === '/api/stickers') {
+          const settings = await readCache.readAppSettings(env.READ_CACHE, serviceDb(env));
+          if (settings.some(row => ['server_enabled', 'feature_stamp_catalog'].includes(row.key) && row.value === false)) {
+            return Response.json({ error: 'スタンプ一覧は現在停止しています' }, { status: 503, headers });
+          }
+        }
         const data = pathname === '/api/status'
           ? await serviceStatus.report(env.READ_CACHE, serviceDb(env), statusFeatures)
           : await secure.stickerCatalog(env.READ_CACHE);

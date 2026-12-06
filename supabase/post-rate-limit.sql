@@ -36,10 +36,13 @@ BEGIN
       DETAIL = ceil(extract(epoch FROM state.blocked_until - current_time_utc))::text;
   END IF;
 
+  IF state.last_post_at > current_time_utc - interval '10 seconds' THEN
+    RAISE SQLSTATE 'PT429' USING MESSAGE = 'CHANPRO_POST_COOLDOWN',
+      DETAIL = ceil(extract(epoch FROM state.last_post_at + interval '10 seconds' - current_time_utc))::text;
+  END IF;
+
   UPDATE public.chanpro_post_cooldowns
-    SET last_post_at = current_time_utc,
-        blocked_until = CASE WHEN state.last_post_at >= current_time_utc - interval '5 seconds'
-          THEN current_time_utc + interval '10 minutes' ELSE NULL END
+    SET last_post_at = current_time_utc, blocked_until = NULL
     WHERE user_id = actor_id;
   RETURN NEW;
 END;

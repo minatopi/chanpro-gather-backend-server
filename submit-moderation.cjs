@@ -2,6 +2,7 @@
 
 const { createHash, createPrivateKey, createPublicKey, sign } = require('node:crypto');
 const { gifSamples } = require('./gif-samples.cjs');
+const { imageMime } = require('./image-uploads.cjs');
 const embeddedImage = /\[DM_IMAGE\](https?:\/\/[^\s\[]+)\[\/DM_IMAGE\]|data:image\/(?:jpeg|png|webp|gif);base64,[a-z0-9+/=]+|https:\/\/(?:i\.ibb\.co|i\.imgbb\.com)\/[^\s<>"'\]]+|https?:\/\/[^\s<>"'\]]+?\.(?:jpe?g|png|webp|gif|bmp)(?:[?#][^\s<>"'\]]*)?(?=$|[\s<>"'\]])/gi;
 
 function failure(message, status) {
@@ -30,46 +31,47 @@ async function classify(apiKey, input, expected) {
   }
 }
 
-function supportedGifHost(url) {
+function supportedImageHost(url) {
   return url.protocol === 'https:' && !url.port && !url.username && !url.password &&
-    (['i.ibb.co', 'i.imgbb.com', 'gifyu.com'].includes(url.hostname) ||
-      /^s[0-9]+\.gifyu\.com$/.test(url.hostname));
+    (['i.ibb.co', 'i.imgbb.com', 'gifyu.com', 'media.tenor.com', 'i.giphy.com'].includes(url.hostname) ||
+      /^(?:s[0-9]+\.gifyu\.com|media[0-9]*\.giphy\.com)$/.test(url.hostname));
 }
 
-async function fetchGif(url) {
+async function fetchModerationImage(url) {
   const signal = AbortSignal.timeout(8000);
   for (let redirects = 0; redirects <= 3; redirects++) {
-    if (!supportedGifHost(url)) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
-    const response = await fetch(url, { redirect: 'manual', signal });
+    if (!supportedImageHost(url)) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
+    const response = await fetch(url, {
+      redirect: 'manual', signal, headers: { Accept: 'image/gif,image/png,image/jpeg,image/webp' }
+    });
     if (![301, 302, 303, 307, 308].includes(response.status)) return response;
     const location = response.headers.get('location');
     await response.body?.cancel();
     if (!location) break;
     url = new URL(location, url);
   }
-  throw failure('GIFを取得できませんでした', 503);
+  throw failure('審査用の画像を取得できませんでした', 503);
 }
 
-async function gifInputs(source) {
+async function moderationImageInputs(source) {
   let data;
   if (/^data:image\/gif;base64,/i.test(source)) {
     data = Buffer.from(source.split(',')[1], 'base64');
   } else {
     const url = new URL(source);
     const gifPath = /\.gif$/i.test(url.pathname);
-    if (!gifPath && (!supportedGifHost(url) || /\.(?:jpe?g|png|webp|bmp)$/i.test(url.pathname))) return [source];
-    let response;
-    try { response = await fetchGif(url); }
-    catch (error) {
-      if (error.status) throw error;
-      throw failure('GIFを取得できませんでした', 503);
-    }
-    if (response.status === 404 || response.status === 410) throw failure('GIFが見つかりませんでした', 400);
-    if (!response.ok || !response.body) throw failure('GIFを取得できませんでした', 503);
-    if (!gifPath && !/^image\/gif(?:;|$)/i.test(response.headers.get('content-type') || '')) {
-      await response.body.cancel();
+    if (!supportedImageHost(url)) {
+      if (gifPath) throw failure('GIFは画像ファイルとしてアップロードしてください', 400);
       return [source];
     }
+    let response;
+    try { response = await fetchModerationImage(url); }
+    catch (error) {
+      if (error.status) throw error;
+      throw failure('審査用の画像を取得できませんでした', 503);
+    }
+    if (response.status === 404 || response.status === 410) throw failure('画像が見つかりませんでした', 400);
+    if (!response.ok || !response.body) throw failure('審査用の画像を取得できませんでした', 503);
     const reader = response.body.getReader();
     const chunks = [];
     let size = 0;
@@ -86,6 +88,11 @@ async function gifInputs(source) {
       }
     } finally { reader.releaseLock(); }
     data = Buffer.concat(chunks);
+    const mime = imageMime(data);
+    if (mime !== 'image/gif') {
+      if (gifPath || !mime) throw failure('画像データを読み取れませんでした', 400);
+      return ['data:' + mime + ';base64,' + data.toString('base64')];
+    }
   }
   try {
     if (!/^GIF8[79]a$/.test(data.toString('ascii', 0, 6))) throw failure('GIFのフレームを読み取れませんでした', 400);
@@ -100,7 +107,7 @@ async function gifInputs(source) {
 
 async function moderateImages(apiKey, images) {
   const results = await Promise.allSettled(Array.from(images, async source => {
-    const samples = await gifInputs(source);
+    const samples = await moderationImageInputs(source);
     await requireModerationResults(samples.map(url =>
       classify(apiKey, [{ type: 'image_url', image_url: { url } }], 1)));
   }));
@@ -117,7 +124,7 @@ function checkModerationResults(results) {
   if (rejected) throw rejected.reason;
 }
 
-async function moderateSubmission(texts, attachment, additionalImages = []) {
+function submissionInputs(texts, attachment, additionalImages = []) {
   const images = new Set();
   for (const url of additionalImages) {
     if (url) images.add(url);
@@ -144,10 +151,26 @@ async function moderateSubmission(texts, attachment, additionalImages = []) {
   }
   if (images.size > 8) throw failure('画像は一度に8枚まで送信できます。', 400);
   if (chunks.length > 32) throw failure('審査できる文字数を超えています。', 400);
-  if (!chunks.length && !images.size) return;
+  return { chunks, images };
+}
+
+function moderationKey() {
   const apiKey = process.env.OPENAI_API_KEY;
   if (!apiKey) throw failure('コンテンツ審査を利用できません。', 503);
 
+  return apiKey;
+}
+
+async function reviewSubmissionMedia(texts, attachment) {
+  const { chunks, images } = submissionInputs(texts, attachment);
+  if (images.size) await moderateImages(moderationKey(), images);
+  return chunks;
+}
+
+async function moderateSubmission(texts, attachment) {
+  const { chunks, images } = submissionInputs(texts, attachment);
+  if (!chunks.length && !images.size) return;
+  const apiKey = moderationKey();
   await requireModerationResults([
     chunks.length && classify(apiKey, chunks, chunks.length),
     images.size && moderateImages(apiKey, images)
@@ -165,10 +188,10 @@ const fallbackCooldownSql = `INSERT INTO post_cooldown_fallback (user_id, last_p
   ON CONFLICT(user_id) DO UPDATE SET
     blocked_until = CASE
       WHEN blocked_until > ?2 THEN blocked_until
-      WHEN last_post_at >= ?2 - 5000 THEN ?2 + 600000
+      WHEN last_post_at > ?2 - 10000 THEN last_post_at + 10000
       ELSE 0 END,
     last_post_at = CASE
-      WHEN blocked_until > ?2 OR last_post_at >= ?2 - 5000 THEN last_post_at
+      WHEN blocked_until > ?2 OR last_post_at > ?2 - 10000 THEN last_post_at
       ELSE ?2 END
   RETURNING blocked_until`;
 
@@ -217,4 +240,4 @@ function moderatedBroadcast(roomName, message) {
   return { payload, signature: sign(null, Buffer.from(payload), getChatKeys().privateKey).toString('base64') };
 }
 
-module.exports = { moderateSubmission, reservePost, moderatedBroadcast, getChatKeys };
+module.exports = { moderateSubmission, reviewSubmissionMedia, reservePost, moderatedBroadcast, getChatKeys };

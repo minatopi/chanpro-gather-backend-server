@@ -31,8 +31,8 @@ D1 は、両 API が参照する Supabase の `app_settings` と、TiDB のユ�
 
 ## 送信のモデレーションと投稿制限
 
-- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。投稿・返信・チャット・DM は先に保存・配信し、文章と対応形式の添付画像をバックグラウンドで `omni-moderation-latest` に送ります。該当した内容は削除され、審査完了まで閲覧される場合があります。通信エラーで保留になった審査は Workers が毎分再試行します。
-- 公開前に Supabase の SQL Editor で [初回の投稿制限 SQL](supabase/post-rate-limit.sql) を適用し、続けて [送信後審査・連投制限の更新 SQL](supabase/post-send-moderation.sql) を適用します。同じアカウントから5秒以内に2件目の投稿リクエストが来ると、その投稿を拒否し、その時点から10分間の追加投稿も拒否します。並行リクエストに対応するため、投稿枠の確保は投稿作成 RPC の前に行います。
+- Workers と Vercel の両方で `OPENAI_API_KEY` を設定します。投稿・返信・チャット・DM の添付画像とプロフィール画像は公開前に `omni-moderation-latest` で審査します。審査サービスに接続できない場合は再送が必要です。文章は送信後に審査し、通信エラーによる保留は Workers が毎分再試行します。
+- 新規環境では [初期の投稿制限 SQL](supabase/post-rate-limit.sql) と [送信後審査の SQL](supabase/post-send-moderation.sql) を順に適用します。導入済みの環境は [投稿間隔を10秒にする SQL](supabase/post-cooldown-10s.sql) を適用します。連続投稿は投稿者単位で10秒間隔とし、早すぎるリクエストには残り秒数を返します。
 - チャットのリアルタイム配信はサーバーが署名し、新しい画面は署名を検証します。Workers と Vercel の両方を使う場合は同じ `SESSION_SECRET` を設定し、フロントエンドとバックエンドを合わせて更新してください。
 
 Supabase で `chanpro_reserve_post` がスキーマキャッシュに見つからない場合、Workers は一時的に D1 で同じ投稿間隔を適用します。SQL を適用すると Supabase に戻ります。D1 に記録した制限状態は Supabase には引き継がれません。
@@ -89,7 +89,11 @@ Supabase の SQL Editor で [ip_list を使った同一IPアカウント照合�
 
 Worker とフロントエンドの公開前に D1 の `0004_service_status.sql` と `0005_image_uploads.sql` を適用します。`/api/status` は過去7日間の記録から機能ごとの最新の成功・サーバーエラーと管理設定を返します。稼働割合は毎分の稼働機能数を時間ごとに集計します。
 
-画像アップロードは保存された画像バイト列の SHA-256 を使って URL を再利用します。プロフィール画像の送信後審査を有効にするには、`post-send-moderation.sql` の適用後に [プロフィール画像用SQL](supabase/profile-image-moderation.sql) を適用します。GIF は画像ファイルとしてアップロードしたものを先頭・中央・末尾のフレームで審査します。
+画像アップロードでは、保存された画像バイトの SHA-256 を使って URL を再利用します。対応ホストの GIF とアップロードした GIF は最大5フレームを審査します。対応外のホストの GIF はファイルとしてアップロードしてください。
 
 `STICKERS_URL` のカタログには、スタンプごとに重複しない固定の `id` を設定できます。従来のカタログで `id` が省略されている間は名前からIDを割り当てるため、名前を変更する場合は `/api/stickers` が返すIDをカタログに明記します。Worker が取得したURLはD1に保存します。Worker が記録する前に変更されたURLが購入履歴に残っている場合は、カタログの該当スタンプに `legacyUrls` として旧URLを設定します。
 
+
+管理者ダッシュボードの「機能設定」から、機能全体または API の操作ごとに有効・無効を設定できます。設定は Supabase の `app_settings` に保存されます。
+
+購入リセットを実施する場合は「スタンプ購入」を一時停止し、進行中の購入処理が完了してから [スタンプの一括返金 SQL](supabase/reset-stamp-purchases-refund.sql) を Supabase SQL Editor で実行します。各ユーザーの購入履歴1件につき150ポイントを加算し、購入履歴を空にしたうえで返金人数と総額を返します。旧形式のURLも返金に含まれます。

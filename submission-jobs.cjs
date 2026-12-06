@@ -8,7 +8,7 @@ const targets = {
 };
 
 async function enqueue(db, ctx, { kind, targetId, contextId, texts, attachment }) {
-  if (!targetId) return null;
+  if (!targetId || (!texts?.length && !attachment)) return null;
   const job = {
     owner_id: String(ctx.user.id), kind, target_id: String(targetId), context_id: contextId || null,
     texts, attachment: attachment || null, next_attempt: new Date(Date.now() + 15000).toISOString()
