@@ -66,7 +66,9 @@ export default {
       }
       try {
         const hours = new URL(request.url).searchParams.get('hours') === '24' ? 24 : 168;
-        return Response.json(await serviceStatus.report(env, statusFeatures, hours), { headers });
+        const rows = await readCache.readAppSettings(env.READ_CACHE, serviceDb(env));
+        const settings = new Map(rows.map(({ key, value }) => [key, value]));
+        return Response.json(await serviceStatus.report(env, statusFeatures, hours, settings), { headers });
       } catch {
         return Response.json({ error: 'Service unavailable' }, { status: 503, headers });
       }

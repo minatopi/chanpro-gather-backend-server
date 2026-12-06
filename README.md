@@ -91,6 +91,8 @@ Worker とフロントエンドの公開前に D1 のマイグレーションを
 
 The status endpoint queries existing Axiom API logs in `AXIOM_DATASET` (default `chanpro`). Set `AXIOM_QUERY_TOKEN` with query access, or use an existing `AXIOM_TOKEN` with query access. Set `AXIOM_ORG_ID` if required. The status endpoint does not emit telemetry or take snapshots.
 
+The endpoint also reads the shared Supabase `app_settings` flags and returns an `enabled` field for each feature. A feature turned off through the management site reports `stopped` even before an Axiom event arrives. When any Axiom query fails, `metricsAvailable` is false and features without observations can report `unknown`. Successful Gather login telemetry uses `login_scope` to distinguish ordinary accounts from admin and developer accounts.
+
 `/api/status` defaults to seven days and accepts `?hours=24`. Latency is calculated from the requests present in the existing logs. The chart shows the proportion of successful responses among observed successful responses and HTTP 5xx errors. Periods without observations have no value. Maintenance and investigation appear when matching events are present in Axiom. Historical D1 telemetry is not imported.
 
 For an existing deployment, deploy the Axiom-backed Worker before applying `0007_drop_d1_status_logs.sql`. This migration permanently deletes the six legacy D1 status tables and their contents.

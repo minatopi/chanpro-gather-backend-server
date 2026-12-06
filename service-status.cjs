@@ -36,13 +36,15 @@ async function query(env, pipeline, start, end) {
 }
 
 function requestPipeline(features) {
-  const cases = features.filter(([id, , actions]) => id !== 'admin_login' && actions.length)
+  const cases = features.filter(([, , actions]) => actions.length)
     .map(([id, , actions]) => {
       const source = id.startsWith('ai_') ? 'chanpro-ai-api' : 'gather-api';
-      return 'source == "' + source + '" and action in (' + list(actions) + '), ' + JSON.stringify(id);
+      const scope = id === 'admin_login' ? ' and loginScope == "admin"'
+        : id === 'login' ? ' and loginScope != "admin"' : '';
+      return 'source == "' + source + '" and action in (' + list(actions) + ')' + scope + ', ' + JSON.stringify(id);
     });
   return 'extend source = tostring(' + field('source') + '), type = tostring(' + field('type') + '), '
-    + 'action = tostring(' + field('action') + ') | '
+    + 'action = tostring(' + field('action') + '), loginScope = tostring(' + field('login_scope') + ') | '
     + 'where (source == "gather-api" and type in ("access", "api_error")) or '
     + '(source == "chanpro-ai-api" and type in ("ai_api", "ai_image_upload")) | '
     + 'extend feature = case(' + [...cases, '""'].join(', ') + '), '
@@ -52,12 +54,12 @@ function requestPipeline(features) {
     + 'where feature != "" and (type != "access" or httpStatus < 400)';
 }
 
-async function report(env, features, hours = 168) {
+async function report(env, features, hours = 168, settings = new Map()) {
   const now = Date.now();
   const since = now - hours * hour;
   const start = Math.floor(now / hour) * hour - (hours - 1) * hour;
   const requests = requestPipeline(features);
-  const [latest, metrics, operations] = await Promise.all([
+  const results = await Promise.allSettled([
     query(env, requests + ' | summarize arg_max(_time, duration, httpStatus) by feature', now - week, now),
     query(env, requests + ' | summarize requests = countif(isnotnull(duration)), durationSum = sum(duration), '
       + 'occurrences = count() by feature, bucket = bin(_time, 1h), httpStatus', since, now),
@@ -66,6 +68,8 @@ async function report(env, features, hours = 168) {
       + 'reason = tostring(' + field('reason') + '), source = tostring(' + field('source') + ') | '
       + 'summarize observedAt = max(_time) by type, feature, action, reason, source, bucket = bin(_time, 1h)', now - week, now)
   ]);
+  const [latest, metrics, operations] = results.map(result => result.status === 'fulfilled' ? result.value : []);
+  const metricsAvailable = results.every(result => result.status === 'fulfilled');
 
   const byFeature = new Map(latest.map(row => [row.feature, row]));
   const totals = new Map();
@@ -107,14 +111,16 @@ async function report(env, features, hours = 168) {
   return {
     updatedAt: now,
     hours,
-    features: features.map(([id, label]) => {
+    metricsAvailable,
+    features: features.map(([id, label, , key = 'feature_' + id]) => {
       const log = byFeature.get(id);
       const observedAt = log ? Date.parse(log._time) : null;
       const stat = totals.get(id);
       const mode = modes.get(id);
-      const state = mode && (mode.at >= (observedAt ?? 0) || (mode.state !== 'running' && log?.httpStatus >= 400))
+      const enabled = settings.get('server_enabled') !== false && settings.get(key) !== false;
+      const state = !enabled ? 'stopped' : mode && (mode.at >= (observedAt ?? 0) || (mode.state !== 'running' && log?.httpStatus >= 400))
         ? mode.state : log?.httpStatus >= 500 ? 'error' : log?.httpStatus < 400 ? 'running' : 'unknown';
-      return { id, label, state, duration: log?.duration ?? null, observedAt,
+      return { id, label, state, enabled, duration: log?.duration ?? null, observedAt,
         requests: stat?.requests ?? 0, averageDuration: stat?.requests ? Math.round(stat.durationSum / stat.requests) : null };
     }),
     events: events.sort((a, b) => b.at - a.at),
