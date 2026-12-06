@@ -70,7 +70,8 @@ export default {
           }
         }
         const data = pathname === '/api/status'
-          ? await serviceStatus.report(env.READ_CACHE, serviceDb(env), statusFeatures)
+          ? await serviceStatus.report(env.READ_CACHE, serviceDb(env), statusFeatures,
+            new URL(request.url).searchParams.get('hours') === '24' ? 24 : 168)
           : await secure.stickerCatalog(env.READ_CACHE);
         return Response.json(data, { headers });
       } catch (error) {

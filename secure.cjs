@@ -1,7 +1,7 @@
 'use strict';
 const { reservePost, moderatedBroadcast, getChatKeys } = require("./submit-moderation.cjs");
 const { enqueue, readStatuses } = require("./submission-jobs.cjs");
-const { readAppSettings, invalidate } = require('./read-cache.cjs');
+const { readAppSettings, readThrough, invalidate } = require('./read-cache.cjs');
 const { actionSetting, controlGroups } = require('./feature-controls.cjs');
 const{createClient:createClient}=require("@supabase/supabase-js"),crypto=require("node:crypto"),SUPABASE_URL=process.env.SUPABASE_URL,SUPABASE_SERVICE_ROLE_KEY=process.env.SUPABASE_SERVICE_ROLE_KEY,SUPABASE_ANON_KEY=process.env.SUPABASE_ANON_KEY||"",IMGBB_API_KEY=process.env.IMGBB_API_KEY||"",IP_HASH_SECRET=process.env.IP_HASH_SECRET||process.env.SUPABASE_SERVICE_ROLE_KEY||"",POSTHOG_PROJECT_KEY=process.env.POSTHOG_PROJECT_KEY||"",SESSION_SECRET=process.env.SESSION_SECRET||process.env.SUPABASE_SERVICE_ROLE_KEY||"",POSTHOG_API_HOST=(process.env.POSTHOG_API_HOST||"https://us.i.posthog.com").replace(/\/$/,""),IP_RATE_LIMIT=Math.max(20,Number(process.env.IP_RATE_LIMIT||120)),IP_RATE_WINDOW_SECONDS=Math.max(60,Number(process.env.IP_RATE_WINDOW_SECONDS||300)),IP_BLOCK_SECONDS=Math.min(1800,Math.max(60,Number(process.env.IP_BLOCK_SECONDS)||1800)),SERVER_COUNT_HASHTAGS=!0,STICKERS_URL=process.env.STICKERS_URL||"https://minatopi.github.io/chanpro-chat-edit/stickers.json",AXIOM_TOKEN=process.env.AXIOM_TOKEN||"",AXIOM_DATASET=process.env.AXIOM_DATASET||"chanpro";
 
@@ -330,15 +330,43 @@ function extractHashtags(content){const text=String(content||""),found=text.matc
 // delta=+1: 投稿作成時に加算 / delta=-1: 投稿削除時に減算(0以下になったタグは削除)
 async function countHashtags(db,content,delta=1){if(!SERVER_COUNT_HASHTAGS)return;try{const tags=extractHashtags(content);if(!tags.length)return;const{error:error}=await db.rpc("adjust_hashtags",{p_tags:tags,p_delta:delta});if(error)console.warn("hashtag update failed:",error.message)}catch(e){console.warn("countHashtags failed:",e?.message||e)}}
 
+const defaultStickerCatalog = 'https://minatopi.github.io/chanpro-chat-edit/stickers.json';
+const stickerUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function stableStickerUuid(id) {
+  const hex = sha256(id).slice(0, 32);
+  return hex.slice(0,8) + '-' + hex.slice(8,12) + '-8' + hex.slice(13,16) +
+    '-8' + hex.slice(17,20) + '-' + hex.slice(20);
+}
+async function fetchStickerDocument() {
+  const urls = [defaultStickerCatalog, 'https://raw.githubusercontent.com/minatopi/chanpro-chat-edit/HEAD/stickers.json'];
+  if (STICKERS_URL !== defaultStickerCatalog) urls.push(STICKERS_URL);
+  for (const url of urls) {
+    try {
+      const response = await fetch(url, { signal: AbortSignal.timeout(3500) });
+      if (response.ok) {
+        const document = await response.json();
+        if (Array.isArray(document) || Array.isArray(document?.stickers)) return document;
+      }
+    } catch (error) {
+      console.warn('Sticker catalog read failed:', error.name);
+    }
+  }
+  throw fail('スタンプ情報を取得できませんでした', 503);
+}
+function ownsSticker(stamps, sticker) {
+  return [sticker.id, ...sticker.legacyIds, ...sticker.legacyUrls].some(value => stamps.includes(value));
+}
+function findSticker(catalog, id) {
+  return catalog.find(entry => entry.id === id.toLowerCase()) || catalog.find(entry => entry.legacyIds.includes(id));
+}
+
 let stickerCache={at:0,map:null};
 let stickerCatalogInFlight;
 
 async function stickerCatalog(cache) {
   if (stickerCache.map && Date.now() - stickerCache.at <= 300000) return [...stickerCache.map.values()];
   stickerCatalogInFlight ||= (async () => {
-    const response = await fetch(STICKERS_URL, { signal: AbortSignal.timeout(4000), cache: 'no-store' });
-    if (!response.ok) throw fail('スタンプ情報を取得できませんでした', 503);
-    const document = await response.json();
+    const document = await readThrough(cache, 'stickers:catalog:v2', 300000, fetchStickerDocument);
     const entries = Array.isArray(document) ? document : document?.stickers;
     if (!Array.isArray(entries)) throw fail('スタンプ一覧の形式を確認してください', 503);
     const map = new Map();
@@ -347,18 +375,22 @@ async function stickerCatalog(cache) {
       if (!name || typeof entry.url !== 'string' || !entry.url.trim()) continue;
       let url;
       try {
-        url = new URL(entry.url, STICKERS_URL);
+        url = new URL(entry.url, defaultStickerCatalog);
         if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) continue;
         if (url.protocol === 'http:') url.protocol = 'https:';
       } catch { continue; }
-      const originalId = entry.id == null ? 'stamp-' + sha256(name).slice(0, 32) : String(entry.id).trim();
-      const id = SAFE_ID.test(originalId) && !map.has(originalId)
+      const namedId = 'stamp-' + sha256(name).slice(0, 32);
+      const originalId = entry.id == null ? namedId : String(entry.id).trim();
+      const legacyId = SAFE_ID.test(originalId)
         ? originalId : 'stamp-' + sha256(originalId + '\n' + name + '\n' + url.href).slice(0, 32);
+      const candidate = String(entry.uuid ?? originalId).trim();
+      const id = stickerUuid.test(candidate) ? candidate.toLowerCase() : stableStickerUuid(legacyId);
       if (map.has(id)) continue;
+      const legacyIds = [...new Set([legacyId, originalId].filter(value => value && value !== id))];
       const price = Number(entry.price ?? 0);
       if (!Number.isSafeInteger(price) || price < 0) continue;
       const aliases = [entry.url, url.href, ...(Array.isArray(entry.legacyUrls) ? entry.legacyUrls.filter(url => typeof url === 'string') : [])];
-      map.set(id, { id, name, url: url.href, price, legacyUrls: [...new Set(aliases)] });
+      map.set(id, { id, name, url: url.href, price, legacyIds, legacyUrls: [...new Set(aliases)] });
     }
     if (entries.length && !map.size) throw fail('利用できるスタンプがありません', 503);
     if (cache && map.size) {
@@ -370,7 +402,7 @@ async function stickerCatalog(cache) {
         }
         const { results } = await cache.prepare('SELECT url, sticker_id FROM sticker_url_aliases').all();
         for (const { url, sticker_id: id } of results) {
-          const sticker = map.get(id);
+          const sticker = findSticker([...map.values()], id);
           if (sticker && !sticker.legacyUrls.includes(url)) sticker.legacyUrls.push(url);
         }
       } catch (error) {
@@ -379,7 +411,10 @@ async function stickerCatalog(cache) {
     }
     stickerCache = { at: Date.now(), map };
     return [...map.values()];
-  })().finally(() => { stickerCatalogInFlight = undefined; });
+  })().catch(error => {
+    if (stickerCache.map && Date.now() - stickerCache.at < 3600000) return [...stickerCache.map.values()];
+    throw error;
+  }).finally(() => { stickerCatalogInFlight = undefined; });
   return stickerCatalogInFlight;
 }
 
@@ -435,10 +470,14 @@ case"admin-feature-list":
 case"admin-feature-save": {
   if (!admin) throw fail("管理者権限が必要です", 403);
   const groups = controlGroups(FEATURES, require('./ai.cjs').statusFeatures);
+  const { operationStates } = require('./service-status.cjs');
+  const operational = [...module.exports.statusFeatures, ...require('./ai.cjs').statusFeatures];
+  const modeKeys = new Set(operational.map(([id]) => 'status_mode_' + id));
   if (action === 'admin-feature-save') {
     const allowed = new Set(groups.flatMap(group => group.controls.map(([key]) => key)));
     const entries = Object.entries(payload.settings || {});
-    if (!entries.length || entries.some(([key, value]) => !allowed.has(key) || typeof value !== 'boolean')) {
+    if (!entries.length || entries.some(([key, value]) => modeKeys.has(key)
+      ? !operationStates.includes(value) : !allowed.has(key) || typeof value !== 'boolean')) {
       throw fail("機能設定を確認してください", 400);
     }
     const { error } = await db.from('app_settings').upsert(entries.map(([key, value]) => ({ key, value })), { onConflict: 'key' });
@@ -447,7 +486,9 @@ case"admin-feature-save": {
     return json(res, 200, { ok: true });
   }
   const settings = await getSettings(db);
-  return json(res, 200, { ok: true, groups: groups.map(({ label, controls }) => ({
+  return json(res, 200, { ok: true, modes: operational.map(([id, label]) => ({
+    key: 'status_mode_' + id, name: label, value: settings.get('status_mode_' + id) || 'running'
+  })), groups: groups.map(({ label, controls }) => ({
     label, controls: controls.map(([key, name]) => ({ key, name, enabled: settings.get(key) !== false }))
   })) });
 }
@@ -530,12 +571,12 @@ case"stamp-purchase":{
   const catalog = await stickerCatalog(req.readCache);
   const sticker = requestedId === null
     ? catalog.find(entry => entry.url === legacyUrl) || catalog.find(entry => entry.legacyUrls.includes(legacyUrl))
-    : catalog.find(entry => entry.id === requestedId);
+    : findSticker(catalog, requestedId);
   if (!sticker) throw fail("存在しないスタンプです", 404);
   const stampId = sticker.id;
   const stamps = Array.isArray(user.stamp_list) ? user.stamp_list : [];
   const points = Number(user.points || 0);
-  if (stamps.includes(stampId) || sticker.legacyUrls.some(url => stamps.includes(url))) {
+  if (ownsSticker(stamps, sticker)) {
     return json(res, 200, { ok: true, alreadyOwned: true, points, stamp_list: stamps });
   }
   const { price } = sticker;
@@ -573,14 +614,14 @@ let sticker = null;
 if (payload.stampId != null) {
  if (!admin && !await isEnabled(db, "feature_stamp_send")) throw failR("スタンプ送信は現在停止しています", 503, "feature_disabled");
  const catalog = await stickerCatalog(req.readCache);
- sticker = catalog.find(entry => entry.id === String(payload.stampId));
+ sticker = findSticker(catalog, requireId(payload.stampId, "スタンプIDが不正です"));
  if (!sticker) throw fail("スタンプが見つかりません", 404);
  const owned = Array.isArray(user.stamp_list) ? user.stamp_list : [];
- if (sticker.price !== 0 && !owned.includes(sticker.id) && !sticker.legacyUrls.some(url => owned.includes(url))) {
+ if (sticker.price !== 0 && !ownsSticker(owned, sticker)) {
   throw fail("このスタンプを購入してください", 403);
  }
 }
-const message=sticker?.url||String(payload.message||"").trim(),realtimeMessage=sticker?.url||String(payload.realtimeMessage||message).trim();if(!message&&!realtimeMessage)throw fail("メッセージが空です",400);if(message.length>2e3)throw fail("メッセージが長すぎます",400);if(realtimeMessage.length>7e5)throw fail("メッセージが大きすぎます",400);const msgId=null==payload.msgId||""===payload.msgId?crypto.randomUUID():requireId(payload.msgId,"メッセージIDが不正です"),roomName=validateChatRoomName(payload.roomName);let replyTo=null;!sticker&&payload.replyTo&&"object"==typeof payload.replyTo&&(replyTo={msgId:payload.replyTo.msgId?String(payload.replyTo.msgId).slice(0,64):null,name:String(payload.replyTo.name||"").slice(0,100),snippet:String(payload.replyTo.snippet||"").slice(0,200)});let row = null;
+const message=sticker?.id||String(payload.message||"").trim(),realtimeMessage=sticker?.id||String(payload.realtimeMessage||message).trim();if(!message&&!realtimeMessage)throw fail("メッセージが空です",400);if(message.length>2e3)throw fail("メッセージが長すぎます",400);if(realtimeMessage.length>7e5)throw fail("メッセージが大きすぎます",400);const msgId=null==payload.msgId||""===payload.msgId?crypto.randomUUID():requireId(payload.msgId,"メッセージIDが不正です"),roomName=validateChatRoomName(payload.roomName);let replyTo=null;!sticker&&payload.replyTo&&"object"==typeof payload.replyTo&&(replyTo={msgId:payload.replyTo.msgId?String(payload.replyTo.msgId).slice(0,64):null,name:String(payload.replyTo.name||"").slice(0,100),snippet:String(payload.replyTo.snippet||"").slice(0,200)});let row = null;
 if (message) {
  const fields = "id,room_name,username,user_id,message,msg_id,reply_to,created_at";
  const authorId = "id-" + user.id;
@@ -598,7 +639,7 @@ if (message) {
   row = data;
  }
 }
-const moderationId=sticker&&row?.message===sticker.url?null:await enqueue(db,ctx,{kind:"chat",targetId:msgId||row?.msg_id,contextId:roomName,texts:[message,realtimeMessage,replyTo?.name,replyTo?.snippet].filter(Boolean)});const broadcastMessage={msgId:msgId,id:"id-"+user.id,name:user.username,icon_url:user.icon_url||"",profile:user.profile||"",points:Number(user.points)||0,verified:!!user.verified,role:user.role||"user",msg:realtimeMessage,time:row?new Date(row.created_at).getTime():Date.now(),replyTo:replyTo};const channel=db.channel("gather-chanpro-chat-"+encodeURIComponent(roomName),{config:{broadcast:{ack:!1,self:!1}}});try{if(typeof channel.httpSend!=="function")throw new Error("httpSend() を利用できません。@supabase/supabase-js 2.107.0以上に更新してください");const sent=await channel.httpSend("gather",{topic:`chanpro-chat/${roomName}/msg`,message:moderatedBroadcast(roomName,broadcastMessage)});if(sent?.error||sent?.status==="error")throw sent.error||new Error("Supabase Realtimeへの配信に失敗しました")}catch(sendError){console.error("チャットRealtime httpSend失敗:",sendError?.message||sendError);throw fail("メッセージのRealtime配信に失敗しました。もう一度送信してください",503)}finally{try{await db.removeChannel(channel)}catch(_){}}return json(res,200,{ok:!0,moderationId,message:row,broadcast:"httpSend",persisted:!!row})}
+const moderationId=sticker&&row?.message===sticker.id?null:await enqueue(db,ctx,{kind:"chat",targetId:msgId||row?.msg_id,contextId:roomName,texts:[message,realtimeMessage,replyTo?.name,replyTo?.snippet].filter(Boolean)});const broadcastMessage={msgId:msgId,id:"id-"+user.id,name:user.username,icon_url:user.icon_url||"",profile:user.profile||"",points:Number(user.points)||0,verified:!!user.verified,role:user.role||"user",msg:realtimeMessage,time:row?new Date(row.created_at).getTime():Date.now(),replyTo:replyTo};const channel=db.channel("gather-chanpro-chat-"+encodeURIComponent(roomName),{config:{broadcast:{ack:!1,self:!1}}});try{if(typeof channel.httpSend!=="function")throw new Error("httpSend() を利用できません。@supabase/supabase-js 2.107.0以上に更新してください");const sent=await channel.httpSend("gather",{topic:`chanpro-chat/${roomName}/msg`,message:moderatedBroadcast(roomName,broadcastMessage)});if(sent?.error||sent?.status==="error")throw sent.error||new Error("Supabase Realtimeへの配信に失敗しました")}catch(sendError){console.error("チャットRealtime httpSend失敗:",sendError?.message||sendError);throw fail("メッセージのRealtime配信に失敗しました。もう一度送信してください",503)}finally{try{await db.removeChannel(channel)}catch(_){}}return json(res,200,{ok:!0,moderationId,message:row,broadcast:"httpSend",persisted:!!row})}
 case"chat-history-delete":{const rawMsgId=String(payload.msgId||""),roomName=validateChatRoomName(payload.roomName);let q=db.from("room_chat_history").delete().eq("room_name",roomName);if(/^db-\d+$/.test(rawMsgId))q=q.eq("id",Number(rawMsgId.slice(3)));else q=q.eq("msg_id",requireId(rawMsgId,"メッセージIDが不正です"));admin||(q=q.in("user_id",["id-"+user.id,String(user.id)]));const{data:deleted,error:error}=await q.select("id,msg_id,room_name");if(error)throw error;return json(res,200,{ok:!0,deleted:deleted||[],realtime:"postgres_changes"})}
 case"chat-pins-save":{const roomName=validateChatRoomName(payload.roomName),pins=Array.isArray(payload.pins)?payload.pins.slice(0,200):[],rows=pins.filter(p=>p&&p.msgId&&/^[A-Za-z0-9_-]{1,80}$/.test(String(p.msgId))).map(p=>({room_name:roomName,msg_id:String(p.msgId),name:String(p.name||"").slice(0,100),text:String(p.text||"").slice(0,500),raw:String(p.raw||p.text||"").slice(0,500),message_time:Math.max(0,Math.trunc(Number(p.time)||0)),pinned_by:user.username,pinned_at:new Date(Number(p.pinnedAt)||Date.now()).toISOString()}));const{data:existing,error:readError}=await db.from("chat_room_pins").select("msg_id").eq("room_name",roomName);if(readError)throw readError;const keep=new Set(rows.map(p=>p.msg_id)),remove=(existing||[]).map(p=>String(p.msg_id)).filter(id=>!keep.has(id));if(rows.length){const{error}=await db.from("chat_room_pins").upsert(rows,{onConflict:"room_name,msg_id"});if(error)throw error}if(remove.length){const{error}=await db.from("chat_room_pins").delete().eq("room_name",roomName).in("msg_id",remove);if(error)throw error}return json(res,200,{ok:!0,count:rows.length})}
 case"ban":{if(!admin)throw fail("BAN権限がありません",403);const targetId=requireId(payload.targetUserId,"対象ユーザーが不正です"),minutes=Math.max(1,Math.min(525600,Number(payload.banMinutes)||5)),{data:target,error:targetError}=await db.from("users").select("id,role,ban_count,points").eq("id",targetId).maybeSingle();if(targetError)throw targetError;if(!target)throw fail("対象ユーザーが見つかりません",404);if("developer"===target.role&&"developer"!==user.role)throw fail("developerをBANできるのはdeveloperのみです",403);const banUntil=new Date(Date.now()+6e4*minutes).toISOString(),{error:error}=await db.from("users").update({ban_count:Number(target.ban_count||0)+1,ban_until:banUntil,points:Math.max(0,Number(target.points||0)-100)}).eq("id",targetId);if(error)throw error;return json(res,200,{ok:!0,banUntil:banUntil})}
@@ -625,11 +666,13 @@ module.exports = async (req, res) => {
     await handle(req, res, ctx);
   } finally {
     const loginFeature = res.__out?.body?.isAdmin ? 'admin_login' : 'login';
-    const feature = FEATURE_OF_ACTION[ctx.action] || ({ login: loginFeature, register: 'register' })[ctx.action];
+    const stickerSend = ctx.action === 'chat-history-add' && ctx.body?.payload?.stampId != null;
+    const feature = stickerSend ? 'stamp_send'
+      : FEATURE_OF_ACTION[ctx.action] || ({ login: loginFeature, register: 'register' })[ctx.action];
     const disabled = ['register_disabled', 'login_disabled', 'admin_login_disabled'].includes(ctx.reason);
     if (!ctx.blocked && !ctx.quiet && !disabled && (res.statusCode < 400 || res.statusCode >= 500)) {
       req.waitUntil(require('./service-status.cjs').record(req.readCache, feature, Date.now(),
-        Date.now() - ctx.t0, res.statusCode >= 500).catch(error => console.warn('Status logging failed:', error.message)));
+        Date.now() - ctx.t0, res.statusCode).catch(error => console.warn('Status logging failed:', error.message)));
     }
     req.waitUntil(afterResponse(req, res, ctx).catch(error => {
       console.warn("afterResponse failed:", error?.message || error);
@@ -641,6 +684,7 @@ module.exports.statusFeatures = [
   ['login', 'ログイン', ['login'], 'login_enabled'],
   ['admin_login', '管理者ログイン', ['login'], 'admin_login_enabled'],
   ['register', 'アカウント登録', ['register'], 'register_enabled'],
-  ...FEATURES
+  ...FEATURES,
+  ['stamp_send', 'スタンプ送信', [], 'feature_stamp_send']
 ];
 module.exports.stickerCatalog = stickerCatalog;
