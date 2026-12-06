@@ -60,20 +60,26 @@ export default {
 
   async fetch(request, env, ctx) {
     const pathname = new URL(request.url).pathname;
-    if (request.method === 'GET' && ['/api/status', '/api/stickers'].includes(pathname)) {
+    if (pathname === '/api/status') {
+      const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
+      if (request.method !== 'GET') {
+        return Response.json({ error: 'Method not allowed' }, { status: 405, headers: { ...headers, Allow: 'GET' } });
+      }
+      try {
+        const hours = new URL(request.url).searchParams.get('hours') === '24' ? 24 : 168;
+        return Response.json(await serviceStatus.report(env, statusFeatures, hours), { headers });
+      } catch {
+        return Response.json({ error: 'Service unavailable' }, { status: 503, headers });
+      }
+    }
+    if (request.method === 'GET' && pathname === '/api/stickers') {
       const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
       try {
-        if (pathname === '/api/stickers') {
-          const settings = await readCache.readAppSettings(env.READ_CACHE, serviceDb(env));
-          if (settings.some(row => ['server_enabled', 'feature_stamp_catalog'].includes(row.key) && row.value === false)) {
-            return Response.json({ error: 'スタンプ一覧は現在停止しています' }, { status: 503, headers });
-          }
+        const settings = await readCache.readAppSettings(env.READ_CACHE, serviceDb(env));
+        if (settings.some(row => ['server_enabled', 'feature_stamp_catalog'].includes(row.key) && row.value === false)) {
+          return Response.json({ error: 'スタンプ一覧は現在停止しています' }, { status: 503, headers });
         }
-        const data = pathname === '/api/status'
-          ? await serviceStatus.report(env, statusFeatures,
-            new URL(request.url).searchParams.get('hours') === '24' ? 24 : 168)
-          : await secure.stickerCatalog(env.READ_CACHE);
-        return Response.json(data, { headers });
+        return Response.json(await secure.stickerCatalog(env.READ_CACHE), { headers });
       } catch (error) {
         console.error('Public API request failed:', error.message);
         return Response.json({ error: 'Service unavailable' }, { status: 503, headers });
