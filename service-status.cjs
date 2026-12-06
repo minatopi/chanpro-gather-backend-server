@@ -1,107 +1,143 @@
-﻿const { readAppSettings } = require('./read-cache.cjs');
+const { readAppSettings } = require('./read-cache.cjs');
 const minute = 60000;
 const hour = 60 * minute;
-const week = 7 * 24 * hour;
+const week = 168 * hour;
 const operationStates = ['running', 'maintenance', 'investigating'];
+const origin = 'https://api.axiom.co';
 
-async function record(cache, feature, at, duration, status) {
-  if (!cache || !feature) return;
-  const bucket = Math.floor(at / minute) * minute;
-  const failed = status >= 500;
-  const statements = [
-    cache.prepare(`INSERT INTO feature_status VALUES (?, ?, ?, ?)
-      ON CONFLICT(feature) DO UPDATE SET observed_at = excluded.observed_at,
-        duration = excluded.duration, failed = excluded.failed
-      WHERE excluded.observed_at >= feature_status.observed_at`)
-      .bind(feature, at, duration, Number(failed)),
-    cache.prepare(`INSERT INTO feature_response_minutes VALUES (?, ?, 1, ?)
-      ON CONFLICT(feature, minute) DO UPDATE SET requests = requests + 1,
-        duration_sum = duration_sum + excluded.duration_sum`).bind(feature, bucket, duration)
-  ];
-  if (failed) statements.push(cache.prepare(`INSERT INTO feature_error_minutes VALUES (?, ?, ?, 1)
-    ON CONFLICT(feature, minute, http_status) DO UPDATE SET occurrences = occurrences + 1`)
-    .bind(feature, bucket, status));
-  await cache.batch(statements);
+function dataset(env) {
+  return env.AXIOM_DATASET || 'chanpro';
 }
 
-async function current(cache, db, features, now = Date.now()) {
-  const [settings, logs] = await Promise.all([
-    readAppSettings(cache, db),
-    cache.prepare('SELECT * FROM feature_status WHERE observed_at >= ?').bind(now - week).all()
-  ]);
+async function post(path, token, body, timeout, orgId) {
+  if (!token) throw new Error('Axiom token is not configured');
+  const headers = { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' };
+  if (orgId) headers['X-Axiom-Org-Id'] = orgId;
+  const response = await fetch(origin + path, {
+    method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(timeout)
+  });
+  if (!response.ok) throw new Error('Axiom status API returned HTTP ' + response.status);
+  return response.json();
+}
+
+async function ingest(env, type, at, fields) {
+  const result = await post('/v1/datasets/' + encodeURIComponent(dataset(env)) + '/ingest',
+    env.AXIOM_TOKEN, [{ _time: new Date(at).toISOString(), source: 'gather-status', type, ...fields }], 2000);
+  if (result.failed || result.ingested === 0) throw new Error('Axiom rejected a status event');
+}
+
+async function record(env, feature, at, duration, status) {
+  if (!feature) return;
+  await ingest(env, 'status_request', at, { status_feature: feature, ms: duration, status });
+}
+
+async function query(env, type, pipeline, start, end, cursor) {
+  const apl = '[' + JSON.stringify(dataset(env)) + '] | where column_ifexists("source", "") == "gather-status" and column_ifexists("type", "") == '
+    + JSON.stringify(type) + ' | ' + pipeline;
+  const data = await post('/v1/datasets/_apl?format=tabular', env.AXIOM_QUERY_TOKEN || env.AXIOM_TOKEN,
+    { apl, startTime: new Date(start).toISOString(), endTime: new Date(end).toISOString(),
+      ...(type === 'status_snapshot' ? { includeCursor: true, cursor } : {}) },
+    5500, env.AXIOM_ORG_ID);
+  if (data.status?.isPartial || (data.status?.warnings?.length && !data.tables?.length)) {
+    throw new Error('Axiom returned incomplete status data');
+  }
+  return {
+    cursor: data.status?.maxCursor,
+    rows: (data.tables || []).flatMap(({ fields, columns }) =>
+      (columns[0] || []).map((_, i) => Object.fromEntries(fields.map(({ name }, j) => [name, columns[j][i]]))))
+  };
+}
+
+const requests = (env, pipeline, start, end) => query(env, 'status_request',
+  'extend feature = tostring(column_ifexists("status_feature", "")), '
+  + 'duration = tolong(column_ifexists("ms", 0)), httpStatus = tolong(column_ifexists("status", 0)) | '
+  + pipeline, start, end);
+
+const latest = (env, now) => requests(env,
+  'summarize arg_max(_time, duration, httpStatus) by feature', now - week, now);
+
+async function snapshot(env, cache, db, features, scheduledTime) {
+  const [settings, logs] = await Promise.all([readAppSettings(cache, db), latest(env, scheduledTime)]);
   const flags = new Map(settings.map(row => [row.key, row.value]));
-  const latest = new Map(logs.results.map(row => [row.feature, row]));
-  return features.map(([id, label, actions, flag = 'feature_' + id]) => {
-    const log = latest.get(id);
+  const lastRequest = new Map(logs.rows.map(row => [row.feature, row]));
+  const states = Object.fromEntries(features.map(([id, , actions, flag = 'feature_' + id]) => {
     const mode = flags.get('status_mode_' + id);
     const stopped = flags.get('server_enabled') === false || flags.get(flag) === false ||
       (actions.length > 0 && actions.every(action => flags.get('feature_action_' +
         (id.startsWith('ai_') ? 'ai_' : '') + action.replaceAll('-', '_')) === false));
     const state = mode === 'maintenance' ? mode : stopped ? 'stopped'
-      : mode === 'investigating' ? mode : log?.failed ? 'error' : 'running';
-    return { id, label, state, duration: log?.duration ?? null, observedAt: log?.observed_at ?? null };
-  });
+      : mode === 'investigating' ? mode : lastRequest.get(id)?.httpStatus >= 500 ? 'error' : 'running';
+    return [id, state];
+  }));
+  await ingest(env, 'status_snapshot', Math.floor(scheduledTime / minute) * minute,
+    { status_states: JSON.stringify(states) });
 }
 
-async function snapshot(cache, db, features, scheduledTime) {
-  const rows = await current(cache, db, features);
-  const sampledAt = Math.floor(scheduledTime / minute) * minute;
-  const changes = rows.flatMap(({ id, state }) => [
-    cache.prepare(`INSERT OR IGNORE INTO feature_state_events
-      SELECT ?, ?, ? WHERE NOT EXISTS (
-        SELECT 1 FROM feature_state_current WHERE feature = ? AND (state = ? OR changed_at >= ?)
-      ) AND (? <> 'running' OR EXISTS (SELECT 1 FROM feature_state_current WHERE feature = ?))`)
-      .bind(id, sampledAt, state, id, state, sampledAt, state, id),
-    cache.prepare(`INSERT INTO feature_state_current VALUES (?, ?, ?)
-      ON CONFLICT(feature) DO UPDATE SET state = excluded.state, changed_at = excluded.changed_at
-      WHERE excluded.state <> feature_state_current.state AND excluded.changed_at > feature_state_current.changed_at`)
-      .bind(id, state, sampledAt)
-  ]);
-  await cache.batch([
-    ...changes,
-    cache.prepare('INSERT OR IGNORE INTO status_history VALUES (?, ?, ?)')
-      .bind(sampledAt, rows.filter(row => row.state === 'running').length, rows.length),
-    cache.prepare('DELETE FROM status_history WHERE sampled_at < ?').bind(sampledAt - week),
-    cache.prepare('DELETE FROM feature_status WHERE observed_at < ?').bind(sampledAt - week),
-    cache.prepare('DELETE FROM feature_response_minutes WHERE minute < ?').bind(sampledAt - week),
-    cache.prepare('DELETE FROM feature_error_minutes WHERE minute < ?').bind(sampledAt - week),
-    cache.prepare('DELETE FROM feature_state_events WHERE changed_at < ?').bind(sampledAt - week)
-  ]);
+async function snapshots(env, start, end) {
+  const rows = [];
+  let cursor;
+  for (;;) {
+    const page = await query(env, 'status_snapshot',
+      'project _time, states = tostring(column_ifexists("status_states", "")) | sort by _time asc | limit 5000',
+      start, end, cursor);
+    rows.push(...page.rows);
+    if (page.rows.length < 5000) return rows;
+    if (!page.cursor || page.cursor === cursor) throw new Error('Axiom status pagination failed');
+    cursor = page.cursor;
+  }
 }
 
-async function report(cache, db, features, hours = 168) {
+async function report(env, features, hours = 168) {
   const now = Date.now();
-  const end = Math.floor(now / hour) * hour;
-  const start = end - (hours - 1) * hour;
-  const since = Math.floor((now - hours * hour) / minute) * minute;
-  const [rows, samples, stats, errors, states] = await Promise.all([
-    current(cache, db, features, now),
-    cache.prepare(`SELECT sampled_at / 3600000 AS bucket, SUM(running) AS running, SUM(total) AS total
-      FROM status_history WHERE sampled_at BETWEEN ? AND ? GROUP BY bucket`).bind(start, now).all(),
-    cache.prepare(`SELECT feature, SUM(requests) AS requests, SUM(duration_sum) AS duration
-      FROM feature_response_minutes WHERE minute >= ? GROUP BY feature`).bind(since).all(),
-    cache.prepare(`SELECT feature, (minute / 3600000) * 3600000 AS bucket, http_status, SUM(occurrences) AS occurrences
-      FROM feature_error_minutes WHERE minute >= ? GROUP BY feature, bucket, http_status ORDER BY bucket DESC`).bind(since).all(),
-    cache.prepare(`SELECT feature, changed_at, state FROM feature_state_events
-      WHERE changed_at >= ? ORDER BY changed_at DESC`).bind(since).all()
+  const start = Math.floor(now / hour) * hour - (hours - 1) * hour;
+  const since = now - hours * hour;
+  const [logs, stats, errors, samples] = await Promise.all([
+    latest(env, now),
+    requests(env, 'summarize requests = count(), averageDuration = avg(duration) by feature', since, now),
+    requests(env, 'where httpStatus >= 500 | summarize occurrences = count() by feature, bucket = bin(_time, 1h), httpStatus', since, now),
+    snapshots(env, since - hour, now)
   ]);
-  const buckets = new Map(samples.results.map(row => [row.bucket, row]));
-  const byFeature = new Map(stats.results.map(row => [row.feature, row]));
+  const ids = new Set(features.map(([id]) => id));
+  const current = new Map();
+  const buckets = new Map();
+  const events = errors.rows.filter(row => ids.has(row.feature)).map(row => ({
+    feature: row.feature, at: Date.parse(row.bucket), state: 'error', httpStatus: row.httpStatus, count: row.occurrences
+  }));
+  const byTime = new Map(samples.map(row => [Date.parse(row._time), JSON.parse(row.states)]));
+  for (const [at, states] of byTime) {
+    const bucket = Math.floor(at / hour) * hour;
+    const sample = buckets.get(bucket) || { running: 0, total: 0 };
+    for (const [feature, state] of Object.entries(states)) {
+      if (!ids.has(feature)) continue;
+      const previous = current.get(feature);
+      if (at >= since && state !== 'error' && state !== previous && (previous || state !== 'running')) {
+        events.push({ feature, at, state });
+      }
+      current.set(feature, state);
+      sample.total++;
+      if (state === 'running') sample.running++;
+    }
+    buckets.set(bucket, sample);
+  }
+  const byFeature = new Map(stats.rows.map(row => [row.feature, row]));
+  const lastRequest = new Map(logs.rows.map(row => [row.feature, row]));
   return {
     updatedAt: now,
     hours,
-    features: rows.map(row => {
-      const stat = byFeature.get(row.id);
-      return { ...row, requests: stat?.requests ?? 0, averageDuration: stat?.requests ? Math.round(stat.duration / stat.requests) : null };
+    features: features.map(([id, label]) => {
+      const stat = byFeature.get(id);
+      const log = lastRequest.get(id);
+      const mode = current.get(id);
+      const state = ['maintenance', 'investigating', 'stopped'].includes(mode)
+        ? mode : log?.httpStatus >= 500 ? 'error' : mode ? 'running' : 'unknown';
+      return { id, label, state, duration: log?.duration ?? null, observedAt: log ? Date.parse(log._time) : null,
+        requests: stat?.requests ?? 0, averageDuration: stat ? Math.round(stat.averageDuration) : null };
     }),
-    events: [
-      ...errors.results.map(row => ({ feature: row.feature, at: row.bucket, state: 'error', httpStatus: row.http_status, count: row.occurrences })),
-      ...states.results.filter(row => row.state !== 'error').map(row => ({ feature: row.feature, at: row.changed_at, state: row.state }))
-    ].sort((a, b) => b.at - a.at),
+    events: events.sort((a, b) => b.at - a.at),
     history: Array.from({ length: hours }, (_, i) => {
       const at = start + i * hour;
-      const sample = buckets.get(at / hour);
-      return { at, running: sample?.running ?? 0, total: sample?.total ?? 0, ratio: sample?.total ? sample.running / sample.total : null };
+      const { running = 0, total = 0 } = buckets.get(at) || {};
+      return { at, running, total, ratio: total ? running / total : null };
     })
   };
 }

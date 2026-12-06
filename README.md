@@ -87,7 +87,11 @@ Supabase の SQL Editor で [ip_list を使った同一IPアカウント照合�
 
 ## ステータスとスタンプの公開
 
-Worker とフロントエンドの公開前に D1 のマイグレーションを適用します。機能別ステータスには `0006_feature_status_history.sql` が必要です。 `/api/status` は標準で過去7日間を返し、`?hours=24` で直近24時間に切り替えられます。機能別の平均応答時間は計測対象のリクエスト件数で加重します。HTTP 5xx は時間帯・機能・HTTPステータス別に集計し、停止・メンテナンス・調査・復旧は状態の変更時刻を記録します。
+Worker とフロントエンドの公開前に D1 のマイグレーションを適用します。
+
+The status endpoint reads telemetry and history from `api.axiom.co`. Set the Worker secret `AXIOM_TOKEN` with ingest access to `AXIOM_DATASET` (default `chanpro`). Set `AXIOM_QUERY_TOKEN` with query access to the same dataset, or grant query access to `AXIOM_TOKEN`. Set `AXIOM_ORG_ID` if required for query authentication.
+
+`/api/status` defaults to seven days and accepts `?hours=24`. Response averages are calculated per request, HTTP 5xx errors are grouped by hour, feature and status code, and operational transitions are derived from minute snapshots. Historical D1 telemetry is not imported.
 
 画像アップロードでは、保存された画像バイトの SHA-256 を使って URL を再利用します。対応ホストの GIF とアップロードした GIF は最大5フレームを審査します。対応外のホストの GIF はファイルとしてアップロードしてください。
 
@@ -97,3 +101,5 @@ Worker とフロントエンドの公開前に D1 のマイグレーションを
 管理者ダッシュボードの「機能設定」から、機能全体または API の操作ごとに有効・無効を設定できます。設定は Supabase の `app_settings` に保存されます。
 
 購入リセットを実施する場合は「スタンプ購入」を一時停止し、進行中の購入処理が完了してから [スタンプの一括返金 SQL](supabase/reset-stamp-purchases-refund.sql) を Supabase SQL Editor で実行します。各ユーザーの購入履歴1件につき150ポイントを加算し、購入履歴を空にしたうえで返金人数と総額を返します。旧形式のURLも返金に含まれます。
+
+For an existing deployment, deploy the Axiom-backed Worker before applying `0007_drop_d1_status_logs.sql`. This migration permanently deletes the six legacy D1 status tables and their contents.
