@@ -665,15 +665,6 @@ module.exports = async (req, res) => {
   try {
     await handle(req, res, ctx);
   } finally {
-    const loginFeature = res.__out?.body?.isAdmin ? 'admin_login' : 'login';
-    const stickerSend = ctx.action === 'chat-history-add' && ctx.body?.payload?.stampId != null;
-    const feature = stickerSend ? 'stamp_send'
-      : FEATURE_OF_ACTION[ctx.action] || ({ login: loginFeature, register: 'register' })[ctx.action];
-    const disabled = ['register_disabled', 'login_disabled', 'admin_login_disabled'].includes(ctx.reason);
-    if (!ctx.blocked && !ctx.quiet && !disabled && (res.statusCode < 400 || res.statusCode >= 500)) {
-      req.waitUntil(require('./service-status.cjs').record(req.axiomEnv || process.env, feature, Date.now(),
-        Date.now() - ctx.t0, res.statusCode).catch(error => console.warn('Status logging failed:', error.message)));
-    }
     req.waitUntil(afterResponse(req, res, ctx).catch(error => {
       console.warn("afterResponse failed:", error?.message || error);
     }));

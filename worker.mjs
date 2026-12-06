@@ -51,7 +51,6 @@ export default {
       ctx.waitUntil(aiSettings.backupPrompts(env.READ_CACHE, env));
       const db = serviceDb(env);
       ctx.waitUntil(submissionJobs.retryJobs(db));
-      ctx.waitUntil(serviceStatus.snapshot(env, env.READ_CACHE, db, statusFeatures, event.scheduledTime));
     } else {
       ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
         .bind(Date.now()).run());
@@ -132,7 +131,6 @@ export default {
         cf: request.cf,
         readCache: env.READ_CACHE,
         tidbEnv: env,
-        axiomEnv: env,
         waitUntil: promise => ctx.waitUntil(promise)
       }, res, adminUser);
       return new Response(output, { status: res.statusCode, headers });

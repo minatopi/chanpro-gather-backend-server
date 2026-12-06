@@ -89,17 +89,8 @@ Supabase の SQL Editor で [ip_list を使った同一IPアカウント照合�
 
 Worker とフロントエンドの公開前に D1 のマイグレーションを適用します。
 
-The status endpoint reads telemetry and history from `api.axiom.co`. Set the Worker secret `AXIOM_TOKEN` with ingest access to `AXIOM_DATASET` (default `chanpro`). Set `AXIOM_QUERY_TOKEN` with query access to the same dataset, or grant query access to `AXIOM_TOKEN`. Set `AXIOM_ORG_ID` if required for query authentication.
+The status endpoint queries existing Axiom API logs in `AXIOM_DATASET` (default `chanpro`). Set `AXIOM_QUERY_TOKEN` with query access, or use an existing `AXIOM_TOKEN` with query access. Set `AXIOM_ORG_ID` if required. The status endpoint does not emit telemetry or take snapshots.
 
-`/api/status` defaults to seven days and accepts `?hours=24`. Response averages are calculated per request, HTTP 5xx errors are grouped by hour, feature and status code, and operational transitions are derived from minute snapshots. Historical D1 telemetry is not imported.
-
-画像アップロードでは、保存された画像バイトの SHA-256 を使って URL を再利用します。対応ホストの GIF とアップロードした GIF は最大5フレームを審査します。対応外のホストの GIF はファイルとしてアップロードしてください。
-
-スタンプ一覧は GitHub Pages のカタログをブラウザーから取得します。Worker も同じカタログを優先し、取得に失敗した場合は同じリポジトリの原本、設定済みの `STICKERS_URL` の順に試します。カタログに `uuid` がある場合はその値を使用し、旧IDのみの場合は安定したUUIDを生成します。チャットはこのUUIDを保存・配信します。旧IDと旧URLの購入履歴は引き続き使用できます。
-
-
-管理者ダッシュボードの「機能設定」から、機能全体または API の操作ごとに有効・無効を設定できます。設定は Supabase の `app_settings` に保存されます。
-
-購入リセットを実施する場合は「スタンプ購入」を一時停止し、進行中の購入処理が完了してから [スタンプの一括返金 SQL](supabase/reset-stamp-purchases-refund.sql) を Supabase SQL Editor で実行します。各ユーザーの購入履歴1件につき150ポイントを加算し、購入履歴を空にしたうえで返金人数と総額を返します。旧形式のURLも返金に含まれます。
+`/api/status` defaults to seven days and accepts `?hours=24`. Latency is calculated from the requests present in the existing logs. The chart shows the proportion of successful responses among observed successful responses and HTTP 5xx errors. Periods without observations have no value. Maintenance and investigation appear when matching events are present in Axiom. Historical D1 telemetry is not imported.
 
 For an existing deployment, deploy the Axiom-backed Worker before applying `0007_drop_d1_status_logs.sql`. This migration permanently deletes the six legacy D1 status tables and their contents.
