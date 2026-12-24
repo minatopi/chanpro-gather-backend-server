@@ -692,6 +692,7 @@ const content=String(payload.content||""),imageUrl=null==payload.image_url?null:
 await reservePost(db,user.id,req.readCache);const{data:data,error:error}=await db.rpc("chanpro_create_post_atomic",{p_user_id:user.id,p_content:content,p_image_url:imageUrl,p_is_limited:!!payload.is_limited&&!!user.verified,p_quote_post_id:quotePostId,p_poll:poll,p_verified:!!user.verified,p_admin:!!admin,p_tags:extractHashtags(content)});if(error)throw error;if(!data?.post)throw new Error("投稿作成の応答が不正です");const moderationId=await enqueue(db,ctx,{kind:"post",targetId:data.post.id,texts:[content,poll?.question,...(poll?.options||[])].filter(Boolean),attachment:imageUrl});return ({ok:!0,moderationId,post:data.post,notifiedFollowers:data.notifiedFollowers!==!1,postBonus:data.postBonus||{awarded:!1,bonus:0,reason:"not_processed"}})
 }
 module.exports.runScheduled = (db,d1)=>features.run(d1,async(owner,payload)=>{
+ settingsByRequest.set(db,{cache:d1});
  const {data:user,error}=await db.from("users").select("id,role,verified,ban_until").eq("id",owner).single();
  if(error || !user || Date.parse(user.ban_until)>Date.now() || (payload.is_limited&&!user.verified)) throw Error("Unavailable author");
  const admin=["admin","developer"].includes(user.role);

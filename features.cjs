@@ -25,29 +25,53 @@ async function run(d1,publish) {
   }
   await d1.prepare("DELETE FROM scheduled_posts WHERE state!='waiting' AND due<?").bind(Date.now()-86400000).run();
 }
-async function signal(d1,user,{op,room,sdp}) {
-  const uid=String(user.id), now=Date.now();
-  if(op==="offer"){
-    if(typeof sdp!=="string" || !sdp || sdp.length>50000) invalid("Invalid offer");
-    await d1.prepare("CREATE TABLE IF NOT EXISTS rtc_rooms(room TEXT PRIMARY KEY, host TEXT, guest TEXT, offer TEXT, answer TEXT, expires INTEGER)").run();
+async function signal(db,user,{op,room,peer,to,sdp}) {
+  const uid=String(user.id), now=Date.now(), until=now+90000;
+  const sql=(q,...args)=>db.prepare(q).bind(...args);
+  if(op==='create'){
+    await db.prepare('CREATE TABLE IF NOT EXISTS call_members(room TEXT,peer TEXT PRIMARY KEY,uid TEXT,expires INTEGER,invite INTEGER,UNIQUE(room,uid))').run();
+    await db.prepare('CREATE TABLE IF NOT EXISTS call_sdp(sender TEXT,recipient TEXT,sdp TEXT,expires INTEGER,PRIMARY KEY(sender,recipient))').run();
     room=crypto.randomUUID();
-    await d1.prepare("INSERT OR REPLACE INTO rtc_rooms(room,host,offer,expires) VALUES(?,?,?,?)").bind(room,uid,sdp,now+300000).run();
-    return {room};
+    peer=crypto.randomUUID();
+    await sql('INSERT INTO call_members VALUES(?,?,?,?,?)',room,peer,uid,until,now+300000).run();
+    return {room,peer};
   }
-  if(!/^[a-f0-9-]{36}$/.test(room)) invalid("招待コードを確認してください");
-  let row;
-  if(op==="join") row=await d1.prepare("SELECT offer FROM rtc_rooms WHERE room=? AND expires>? AND guest IS NULL AND host<>?").bind(room,now,uid).first();
-  if(op==="answer" && typeof sdp==="string" && sdp && sdp.length<=50000)
-    row=await d1.prepare("UPDATE rtc_rooms SET guest=?,answer=?,offer=NULL WHERE room=? AND expires>? AND guest IS NULL AND host<>? RETURNING room").bind(uid,sdp,room,now,uid).first();
-  if(op==="poll") row=await d1.prepare("SELECT answer FROM rtc_rooms WHERE room=? AND host=? AND expires>?").bind(room,uid,now).first();
-  if(op==="close") {
-    await d1.prepare("DELETE FROM rtc_rooms WHERE room=? AND host=?").bind(room,uid).run();
+  if(typeof room!=='string'||!/^[a-f0-9-]{36}$/.test(room)) invalid('招待コードを確認してください');
+  if(op==='join'){
+    peer=crypto.randomUUID();
+    const row=await sql(`INSERT OR IGNORE INTO call_members
+      SELECT ?,?,?,?,max(invite) FROM call_members WHERE room=? AND expires>?
+      HAVING count(*) BETWEEN 1 AND 5 AND max(invite)>? RETURNING peer`,room,peer,uid,until,room,now,now).first();
+    if(!row)invalid('期限切れ、満員、または参加済みです');
+    return {room,peer};
+  }
+  if(typeof peer!=='string')invalid('Invalid peer');
+  if(op==='leave'){
+    const row=await sql('DELETE FROM call_members WHERE room=? AND peer=? AND uid=? RETURNING peer',room,peer,uid).first();
+    if(row)await sql('DELETE FROM call_sdp WHERE sender=? OR recipient=?',peer,peer).run();
     return {ok:true};
   }
-  return row || invalid("招待が無効、使用済み、または期限切れです");
+  if(op==='send'&&typeof to==='string'&&to!==peer&&typeof sdp==='string'&&sdp.length&&sdp.length<=50000){
+    const row=await sql(`INSERT OR IGNORE INTO call_sdp SELECT ?,?,?,?
+      WHERE EXISTS(SELECT 1 FROM call_members WHERE room=? AND uid=? AND peer=? AND expires>?)
+      AND EXISTS(SELECT 1 FROM call_members WHERE room=? AND peer=? AND expires>?) RETURNING sender`,
+      peer,to,sdp,now+90000,room,uid,peer,now,room,to,now).first();
+    if(!row)invalid('接続相手を確認できません');
+    return {ok:true};
+  }
+  if(op==='poll'){
+    const self=await sql('UPDATE call_members SET expires=? WHERE room=? AND uid=? AND peer=? AND expires>? RETURNING peer',until,room,uid,peer,now).first();
+    if(!self)invalid('通話が終了しました');
+    const {results}=await sql(`SELECT m.peer,s.sdp FROM call_members m LEFT JOIN call_sdp s
+      ON s.sender=m.peer AND s.recipient=? AND s.expires>? WHERE m.room=? AND m.expires>? AND m.peer<>?`,peer,now,room,now,peer).all();
+    return {members:results};
+  }
+  invalid('Invalid operation');
 }
-async function cleanup(d1){
-  if(await d1.prepare("SELECT name FROM sqlite_master WHERE name='rtc_rooms'").first())
-    await d1.prepare("DELETE FROM rtc_rooms WHERE expires<=?").bind(Date.now()).run();
+async function cleanup(db){
+  for(const name of ['rtc_rooms','call_sdp','call_members']){
+    if(await db.prepare('SELECT name FROM sqlite_master WHERE name=?').bind(name).first())
+      await db.prepare('DELETE FROM '+name+' WHERE expires<=?').bind(Date.now()).run();
+  }
 }
 module.exports={schedule,run,signal,cleanup};
