@@ -1,3 +1,4 @@
+import features from './features.cjs';
 import secure from './secure.cjs';
 import ai from './ai.cjs';
 import aiSettings from './ai-settings.cjs';
@@ -51,6 +52,8 @@ export default {
       ctx.waitUntil(aiSettings.backupPrompts(env.READ_CACHE, env));
       const db = serviceDb(env);
       ctx.waitUntil(submissionJobs.retryJobs(db));
+      ctx.waitUntil(secure.runScheduled(db,env.READ_CACHE));
+      ctx.waitUntil(features.cleanup(env.READ_CACHE));
     } else {
       ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
         .bind(Date.now()).run());

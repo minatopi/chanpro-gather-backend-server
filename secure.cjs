@@ -105,9 +105,9 @@ async function loadAccessiblePost(db,postId,user,admin,message="この投稿は�
 function chunk(list,size){const out=[];for(let i=0;i<list.length;i+=size)out.push(list.slice(i,i+size));return out}
 const READ_PROXY_TABLES=new Set(["posts","users","notifications","follows","reposts","bookmarks","reports","hashtags","likes","poll_votes","replies","user_devices","chat_image_assets","messages","chat_device_bans","gather_reports","room_chat_history","chat_room_pins","chat_rooms","banned_devices"]);
 const ADMIN_ONLY_READ_TABLES=new Set(["reports","gather_reports","chat_device_bans","banned_devices"]);
-const ALWAYS_PRIVATE_USER_COLUMNS=new Set(["password_hash","auth_user_id"]);
+const ALWAYS_PRIVATE_USER_COLUMNS=new Set(["line_user_id","password_hash","auth_user_id"]);
 const ADMIN_USER_COLUMNS=new Set(["ip_list","last_login_ip","last_login_ip_address"]);
-const SELF_ONLY_USER_COLUMNS=new Set(["line_user_id","settings"]);
+const SELF_ONLY_USER_COLUMNS=new Set(["settings"]);
 function extractPostIds(filter){
  const value=String(filter||"");
  let m=value.match(/^eq\.([0-9a-f-]{36})$/i);if(m)return[m[1]];
@@ -269,13 +269,13 @@ async function readProfile(db, user, admin, targetId, ip, ipHash, part) {
   return { ...header, ...timeline, ...connections, users: [header.profile, ...users] };
 }
 
-async function proxyReadBatch(payload,ip,user,admin,db,ctx){
+async function proxyReadBatch(payload,user,admin,db){
  if(!SUPABASE_SERVICE_ROLE_KEY)throw fail("Vercel環境変数 SUPABASE_SERVICE_ROLE_KEY が設定されていません",503);
  if(!user?.id)throw fail("読み込みにはログインが必要です",401);
  const input=Array.isArray(payload.requests)?payload.requests:[];
  if(!input.length||input.length>30)throw fail("読み込み件数は1〜30件にしてください",400);
  const requests=input.map(item=>validateReadRequest(item,user,admin));
- const readTask=Promise.all(requests.map(async r=>{
+ const results=await Promise.all(requests.map(async r=>{
   // 非認証ユーザーが限定投稿の返信を読めないよう、親投稿をサーバー側で確認。
   if(r.table==="replies"&&!user.verified&&!admin){
    const ids=extractPostIds(r.url.searchParams.get("post_id"));
@@ -291,8 +291,7 @@ async function proxyReadBatch(payload,ip,user,admin,db,ctx){
   for(const key of ["content-type","content-range","preference-applied","content-profile","accept-profile","cache-control","etag","last-modified"])if(upstream.headers.get(key))headers[key]=upstream.headers.get(key);
   return {status:upstream.status,headers,body};
  }));
- ctx.later.push(axiomLog("db_read_batch",ip,{user_id:String(user.id),username:user.username||null,request_count:requests.length,reads:requests.map(r=>({table:r.table,method:r.method,query_keys:[...new Set([...r.url.searchParams.keys()])]}))}));
- const results=await readTask;
+
  return {ok:true,results};
 }
 
@@ -492,7 +491,7 @@ case"admin-feature-save": {
     label, controls: controls.map(([key, name]) => ({ key, name, enabled: settings.get(key) !== false }))
   })) });
 }
-case"db-read-batch":{const result=await proxyReadBatch(payload,ip,user,admin,db,ctx);return json(res,200,result)}
+case"db-read-batch":{const result=await proxyReadBatch(payload,user,admin,db);return json(res,200,result)}
 case"profile-read": return json(res, 200, await readProfile(db, user, admin, requireId(payload.targetUserId, "\u30e6\u30fc\u30b6\u30fcID\u304c\u4e0d\u6b63\u3067\u3059"), ip, ipHash, payload.part));
 case"search": {
   const term = String(payload.term || '').trim().slice(0, 160);
@@ -512,7 +511,8 @@ case"moderation-status":{
  const ids=Array.isArray(payload.ids)?payload.ids.slice(0,30).map(id=>requireId(id,"Invalid moderation receipt")):[];
  return json(res,200,{ok:true,jobs:ids.length?await readStatuses(db,user.id,ids):[]});
 }
-case"post-create":{const content=String(payload.content||""),imageUrl=null==payload.image_url?null:String(payload.image_url),quotePostId=null==payload.quote_post_id?null:requireId(payload.quote_post_id,"引用元の投稿IDが不正です"),poll=normalizePoll(payload.poll);if(!(content.trim()||imageUrl||quotePostId||poll))throw fail("投稿内容を入力してください",400);if(content.length>1e5)throw fail("投稿内容が長すぎます",400);for(const match of content.matchAll(/```html\s*\n([\s\S]*?)\n```/gi)){if(match[1].length>80000)throw fail("HTML\u306f80,000\u6587\u5b57\u4ee5\u5185\u3067\u3059",400)}const visibleContent=content.replace(/```html\s*[\s\S]*?```/gi,"");if((visibleContent.match(/\n/g)||[]).length>30)throw fail("投稿の改行は最大30回までです（HTMLプログラム内は対象外）",400);if(imageUrl&&imageUrl.length>1e4)throw fail("画像URLが長すぎます",400);await reservePost(db,user.id,req.readCache);const{data:data,error:error}=await db.rpc("chanpro_create_post_atomic",{p_user_id:user.id,p_content:content,p_image_url:imageUrl,p_is_limited:!!payload.is_limited&&!!user.verified,p_quote_post_id:quotePostId,p_poll:poll,p_verified:!!user.verified,p_admin:!!admin,p_tags:extractHashtags(content)});if(error)throw error;if(!data?.post)throw new Error("投稿作成の応答が不正です");const moderationId=await enqueue(db,ctx,{kind:"post",targetId:data.post.id,texts:[content,poll?.question,...(poll?.options||[])].filter(Boolean),attachment:imageUrl});return json(res,200,{ok:!0,moderationId,post:data.post,notifiedFollowers:data.notifiedFollowers!==!1,postBonus:data.postBonus||{awarded:!1,bonus:0,reason:"not_processed"}})}
+case "rtc-signal":return json(res,200,await features.signal(req.readCache,user,payload));
+case "post-create":return json(res,200,await publishPost(db,req,ctx,user,admin,payload,false));
 case"reply-create":{const postId=requireId(payload.post_id,"返信先の投稿IDがありません"),content=String(payload.content||"").trim(),parentReplyId=null==payload.parent_reply_id?null:requireId(payload.parent_reply_id,"返信先が不正です");if(!content)throw fail("返信内容を入力してください",400);if(content.length>2e4)throw fail("返信内容が長すぎます",400);const[postResult,parentResult]=await Promise.all([db.from("posts").select("id,user_id,is_limited").eq("id",postId).maybeSingle(),parentReplyId?db.from("replies").select("id,post_id,user_id").eq("id",parentReplyId).maybeSingle():Promise.resolve({data:null,error:null})]),{data:post,error:postError}=postResult;if(postError)throw postError;if(!post)throw fail("返信先の投稿が見つかりません",404);if(post.is_limited&&post.user_id!==user.id&&!admin&&!user.verified)throw fail("この限定投稿には認証済みユーザーのみ返信できます",403);let parentAuthor=null;if(parentReplyId){const{data:parent,error:parentError}=parentResult;if(parentError)throw parentError;if(!parent||String(parent.post_id)!==postId)throw fail("返信先が見つかりません",400);parentAuthor=parent.user_id}const row={post_id:postId,user_id:user.id,content:content,parent_reply_id:parentReplyId},{data:data,error:error}=await db.from("replies").insert(row).select("id,post_id,user_id,content,parent_reply_id,created_at").single();if(error)throw error;const moderationId=await enqueue(db,ctx,{kind:"reply",targetId:data.id,contextId:postId,texts:[content]});const targets=[...new Set([parentAuthor||post.user_id])],[_,refreshResult]=await Promise.all([addNotifications(db,targets.map(uid=>({user_id:uid,actor_id:user.id,type:"reply",post_id:postId}))),db.from("replies").select("id,post_id,user_id,content,parent_reply_id,created_at").eq("post_id",postId).order("created_at",{ascending:!0}).limit(1e3)]),{data:updatedReplies,error:replyRefreshError}=refreshResult;if(replyRefreshError)throw replyRefreshError;return json(res,200,{ok:!0,moderationId,reply:data,replies:updatedReplies||[]})}
 case"reply-delete":{
  const replyId = requireId(payload.replyId, "\u8fd4\u4fe1ID\u304c\u3042\u308a\u307e\u305b\u3093");
@@ -655,10 +655,13 @@ async function recordUserIp(db,userId,rawIp,{login:login=!1}={}){const ip=normal
 /* ---- [管理サイト連携] ユーザー操作ログ(Axiom)。パスワード・本文などの中身は記録しない ---- */
 const ACTIVITY_FIELDS=["icon_url","cover_url","profile","program_urls","profile_music","settings","newUsername","newPassword"];
 
-function describeAction(action,payload,out){const s=v=>String(null==v?"":v);switch(action){case"post-create":return["post_created",{post_id:s(out?.post?.id),is_limited:!!out?.post?.is_limited,length:s(payload.content).length,has_image:!!payload.image_url,has_poll:!!payload.poll,has_quote:!!payload.quote_post_id,bonus:Number(out?.postBonus?.bonus||0)}];case"post-delete":return["post_deleted",{post_id:s(payload.postId)}];case"reply-create":return["reply_created",{post_id:s(payload.post_id),reply_id:s(out?.reply?.id),length:s(payload.content).length}];case"reply-delete":return["reply_deleted",{reply_id:s(payload.replyId)}];case"post-like-toggle":return["like_toggled",{post_id:s(payload.postId),liked:!!out?.liked}];case"repost-toggle":return["repost_toggled",{post_id:s(payload.postId),reposted:!!out?.reposted}];case"bookmark-toggle":return["bookmark_toggled",{post_id:s(payload.postId),bookmarked:!!out?.bookmarked}];case"poll-vote":if(out?.alreadyVoted)return null;return["poll_voted",{post_id:s(payload.postId),option:Number(payload.optionIndex)}];case"follow-toggle":return["follow_toggled",{target_id:s(payload.targetUserId),following:!!out?.following}];case"dm-send":return["dm_sent",{recipient_id:s(payload.recipientId),length:s(payload.content).length}];case"report":return["report_submitted",{kind:"report",length:s(payload.message).length}];case"report-create":return["report_submitted",{kind:"user",target_id:s(payload.targetUserId),post_id:s(payload.postId)||void 0}];case"stamp-purchase":if(out?.alreadyOwned)return null;return["stamp_purchased",{points_after:Number(out?.points)}];case"chat-points":return["chat_points",{amount:Number(out?.amount||0),points_after:Number(out?.points)}];case"profile-music-save":return["profile_music_saved",{music_id:s(payload.music?.music_id),size_bytes:Number(payload.music?.size||0),mime:String(payload.music?.mime||"").slice(0,100)}];case"user-update":{const fields=ACTIVITY_FIELDS.filter(k=>Object.prototype.hasOwnProperty.call(payload,k)).map(k=>"newPassword"===k?"password":"newUsername"===k?"username":k);return["user_updated",{fields:fields.join(","),new_username:payload.newUsername?s(payload.newUsername).slice(0,100):void 0}]}case"account-delete":return["account_deleted",{}];case"ban":case"admin-user-update":case"ip-ban":case"ip-unban":if("admin-user-update"===action&&!0===payload.deleteAccount)return["account_deleted",{by_admin:!0,target_id:s(payload.targetUserId)}];return["admin_api_action",{op:action,target_id:s(payload.targetUserId)||void 0,role:payload.role,verified:payload.verified,delete_account:!0===payload.deleteAccount||void 0,minutes:payload.banMinutes??payload.minutes,ip:payload.ipAddress?s(payload.ipAddress):void 0}];default:return null}}
+function describeAction(action,payload,out){const s=v=>String(null==v?"":v);switch(action){case"post-create":if(out?.scheduledAt)return null;return["post_created",{post_id:s(out?.post?.id),is_limited:!!out?.post?.is_limited,length:s(payload.content).length,has_image:!!payload.image_url,has_poll:!!payload.poll,has_quote:!!payload.quote_post_id,bonus:Number(out?.postBonus?.bonus||0)}];case"post-delete":return["post_deleted",{post_id:s(payload.postId)}];case"reply-create":return["reply_created",{post_id:s(payload.post_id),reply_id:s(out?.reply?.id),length:s(payload.content).length}];case"reply-delete":return["reply_deleted",{reply_id:s(payload.replyId)}];case"post-like-toggle":return["like_toggled",{post_id:s(payload.postId),liked:!!out?.liked}];case"repost-toggle":return["repost_toggled",{post_id:s(payload.postId),reposted:!!out?.reposted}];case"bookmark-toggle":return["bookmark_toggled",{post_id:s(payload.postId),bookmarked:!!out?.bookmarked}];case"poll-vote":if(out?.alreadyVoted)return null;return["poll_voted",{post_id:s(payload.postId),option:Number(payload.optionIndex)}];case"follow-toggle":return["follow_toggled",{target_id:s(payload.targetUserId),following:!!out?.following}];case"dm-send":return["dm_sent",{recipient_id:s(payload.recipientId),length:s(payload.content).length}];case"report":return["report_submitted",{kind:"report",length:s(payload.message).length}];case"report-create":return["report_submitted",{kind:"user",target_id:s(payload.targetUserId),post_id:s(payload.postId)||void 0}];case"stamp-purchase":if(out?.alreadyOwned)return null;return["stamp_purchased",{points_after:Number(out?.points)}];case"chat-points":return["chat_points",{amount:Number(out?.amount||0),points_after:Number(out?.points)}];case"profile-music-save":return["profile_music_saved",{music_id:s(payload.music?.music_id),size_bytes:Number(payload.music?.size||0),mime:String(payload.music?.mime||"").slice(0,100)}];case"user-update":{const fields=ACTIVITY_FIELDS.filter(k=>Object.prototype.hasOwnProperty.call(payload,k)).map(k=>"newPassword"===k?"password":"newUsername"===k?"username":k);return["user_updated",{fields:fields.join(","),new_username:payload.newUsername?s(payload.newUsername).slice(0,100):void 0}]}case"account-delete":return["account_deleted",{}];case"ban":case"admin-user-update":case"ip-ban":case"ip-unban":if("admin-user-update"===action&&!0===payload.deleteAccount)return["account_deleted",{by_admin:!0,target_id:s(payload.targetUserId)}];return["admin_api_action",{op:action,target_id:s(payload.targetUserId)||void 0,role:payload.role,verified:payload.verified,delete_account:!0===payload.deleteAccount||void 0,minutes:payload.banMinutes??payload.minutes,ip:payload.ipAddress?s(payload.ipAddress):void 0}];default:return null}}
 
 // レスポンスを返した後に、アクセスログ(所要時間ms・HTTPステータスつき)・操作ログ・エラーログ・IP保存をまとめて行う(ユーザーを待たせない)
-async function afterResponse(req,res,ctx){const later=ctx.later.length?Promise.allSettled(ctx.later):null;if(!ctx.ip||ctx.blocked)return void(later&&await later);const status=Number(res.statusCode)||0,ms=Date.now()-ctx.t0,out=res.__out?.body,payload=ctx.body?.payload||{},user=ctx.user,base={ip_hash:ctx.ipHash,action:ctx.action,status:status,ms:ms},who=user?{user_id:String(user.id),username:String(user.username||"")}:{},authAction="login"===ctx.action||"register"===ctx.action,events=[];user&&events.push(["access",{...base,...who,page:String(ctx.body?.page||req.headers.referer||"").slice(0,300)}]);if(status>=400&&!ctx.quiet&&(!authAction||status>=500))events.push(["api_error",{...base,...who,message:String(ctx.error||out?.error||"").slice(0,300),reason:ctx.reason||void 0}]);else if(user&&status<400){const ev=describeAction(ctx.action,payload,out);ev&&events.push([ev[0],{...who,...ev[1],...ctx.extra}])}if(authAction&&status<400&&ctx.loginUserId)events.push(["access",{action:ctx.action,status,ms,...(ctx.action==="login"?{login_scope:["admin","developer"].includes(out?.user?.role)?"admin":"user"}:{})}]);const now=(new Date).toISOString(),info=ipInfoCache.get(ctx.ip)||{};try{await axiomIngest(events.map(([type,props])=>({_time:now,source:"gather-api",type:type,ip:ctx.ip,...info,...props})));const uid=ctx.loginUserId||user?.id;uid&&ctx.db&&await recordUserIp(ctx.db,uid,ctx.ip,{login:!!ctx.loginUserId});}finally{later&&await later}}
+function isReadAction(action){
+ return ["read","dm_read"].includes(FEATURE_OF_ACTION[action]) || action==="chat-history-list" || action==="rtc-signal";
+}
+async function afterResponse(req,res,ctx){const later=ctx.later.length?Promise.allSettled(ctx.later):null;if(!ctx.ip||ctx.blocked||isReadAction(ctx.action))return void(later&&await later);const status=Number(res.statusCode)||0,ms=Date.now()-ctx.t0,out=res.__out?.body,payload=ctx.body?.payload||{},user=ctx.user,base={ip_hash:ctx.ipHash,action:ctx.action,status:status,ms:ms},who=user?{user_id:String(user.id),username:String(user.username||"")}:{},authAction="login"===ctx.action||"register"===ctx.action,events=[];user&&events.push(["access",{...base,...who,page:String(ctx.body?.page||req.headers.referer||"").slice(0,300)}]);if(status>=400&&!ctx.quiet&&(!authAction||status>=500))events.push(["api_error",{...base,...who,message:String(ctx.error||out?.error||"").slice(0,300),reason:ctx.reason||void 0}]);else if(user&&status<400){const ev=describeAction(ctx.action,payload,out);ev&&events.push([ev[0],{...who,...ev[1],...ctx.extra}])}if(authAction&&status<400&&ctx.loginUserId)events.push(["access",{action:ctx.action,status,ms,...(ctx.action==="login"?{login_scope:["admin","developer"].includes(out?.user?.role)?"admin":"user"}:{})}]);const now=(new Date).toISOString(),info=ipInfoCache.get(ctx.ip)||{};try{await axiomIngest(events.map(([type,props])=>({_time:now,source:"gather-api",type:type,ip:ctx.ip,...info,...props})));const uid=ctx.loginUserId||user?.id;uid&&ctx.db&&await recordUserIp(ctx.db,uid,ctx.ip,{login:!!ctx.loginUserId});}finally{later&&await later}}
 
 module.exports = async (req, res) => {
   const ctx = { t0: Date.now(), later: [] };
@@ -679,3 +682,23 @@ module.exports.statusFeatures = [
   ['stamp_send', 'スタンプ送信', [], 'feature_stamp_send']
 ];
 module.exports.stickerCatalog = stickerCatalog;
+
+const features=require("./features.cjs");
+async function publishPost(db,req,ctx,user,admin,payload,scheduled){
+const content=String(payload.content||""),imageUrl=null==payload.image_url?null:String(payload.image_url),quotePostId=null==payload.quote_post_id?null:requireId(payload.quote_post_id,"引用元の投稿IDが不正です"),poll=normalizePoll(payload.poll);if(!(content.trim()||imageUrl||quotePostId||poll))throw fail("投稿内容を入力してください",400);if(content.length>1e5)throw fail("投稿内容が長すぎます",400);for(const match of content.matchAll(/```html\s*\n([\s\S]*?)\n```/gi)){if(match[1].length>80000)throw fail("HTML\u306f80,000\u6587\u5b57\u4ee5\u5185\u3067\u3059",400)}const visibleContent=content.replace(/```html\s*[\s\S]*?```/gi,"");if((visibleContent.match(/\n/g)||[]).length>30)throw fail("投稿の改行は最大30回までです（HTMLプログラム内は対象外）",400);if(imageUrl&&imageUrl.length>1e4)throw fail("画像URLが長すぎます",400);if(payload.scheduledAt!=null && !scheduled) {
+ const {is_limited,poll:rawPoll,scheduledAt}=payload;
+ return features.schedule(req.readCache,user.id,{content,image_url:imageUrl,is_limited:!!is_limited,quote_post_id:quotePostId,poll:rawPoll,scheduledAt});
+}
+await reservePost(db,user.id,req.readCache);const{data:data,error:error}=await db.rpc("chanpro_create_post_atomic",{p_user_id:user.id,p_content:content,p_image_url:imageUrl,p_is_limited:!!payload.is_limited&&!!user.verified,p_quote_post_id:quotePostId,p_poll:poll,p_verified:!!user.verified,p_admin:!!admin,p_tags:extractHashtags(content)});if(error)throw error;if(!data?.post)throw new Error("投稿作成の応答が不正です");const moderationId=await enqueue(db,ctx,{kind:"post",targetId:data.post.id,texts:[content,poll?.question,...(poll?.options||[])].filter(Boolean),attachment:imageUrl});return ({ok:!0,moderationId,post:data.post,notifiedFollowers:data.notifiedFollowers!==!1,postBonus:data.postBonus||{awarded:!1,bonus:0,reason:"not_processed"}})
+}
+module.exports.runScheduled = (db,d1)=>features.run(d1,async(owner,payload)=>{
+ const {data:user,error}=await db.from("users").select("id,role,verified,ban_until").eq("id",owner).single();
+ if(error || !user || Date.parse(user.ban_until)>Date.now() || (payload.is_limited&&!user.verified)) throw Error("Unavailable author");
+ const admin=["admin","developer"].includes(user.role);
+ const keys=["server_enabled","feature_post",actionSetting("post-create")];
+ if(payload.poll) keys.push("feature_poll","feature_poll_create");
+ for(const key of keys) if(!await isEnabled(db,key)) throw Error("Disabled");
+ const ctx={user,later:[]};
+ try {await publishPost(db,{readCache:d1},ctx,user,admin,payload,true)}
+ finally {await Promise.allSettled(ctx.later)}
+});
