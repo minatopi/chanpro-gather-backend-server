@@ -309,7 +309,7 @@ function inputImageUrls(body) {
   return [...new Set(images.map(validateImgBBUrl))];
 }
 
-async function callOpenAIChat(messages, user, customSystemPrompt, signal, voiceMode, model = OPENAI_CHAT_MODEL) {
+async function callOpenAIChat(messages, user, customSystemPrompt, signal, voiceMode, codeMode = false, model = OPENAI_CHAT_MODEL) {
   if (!OPENAI_API_KEY) throw Object.assign(new Error('Vercel環境変数 OPENAI_API_KEY が設定されていません'), { status: 503 });
   const formatted = messages.map(row => {
     const images = readImageUrls(row);
@@ -328,6 +328,10 @@ async function callOpenAIChat(messages, user, customSystemPrompt, signal, voiceM
       model,
       messages: [
         { role: 'system', content: (String(customSystemPrompt || '').trim() || 'あなたはChanProのAIアシスタントです。日本語で、わかりやすく、正確に回答してください。必要なら箇条書きで整理し、分からないことは分からないと伝えてください。ユーザーが画像を送った場合は、その画像の内容を確認して回答してください。').slice(0, 6000) },
+        ...(codeMode ? [{
+          role: 'system',
+          content: 'Code generation mode. Respond in the user’s language. For implementation requests provide working source code in fenced blocks with language identifiers and concise usage instructions. Treat visual descriptions and attached images as implementation references. Answer programming questions directly. Never claim to have rendered an image.'
+        }] : []),
         ...(voiceMode ? [{
           role: 'system',
           content: 'For the voice interface, start with exactly one label on its own line: [normal], [happy], [sad], [angry], [surprised], [sleepy] or [wink]. Pick the expression that best fits your reply, then write the actual answer on the next line. Use natural spoken language and keep the answer brief when the request allows it.'
@@ -432,7 +436,7 @@ async function handleChat(db, user, body, ctx) {
     ),
     readPrompt(db.settings, db, user.id)
   ]);
-  const { answer, expression } = await callOpenAIChat(history, user, system, ctx.signal, body.voiceMode === true);
+  const { answer, expression } = await callOpenAIChat(history, user, system, ctx.signal, body.voiceMode === true, body.mode === 'code');
   const { message: saved } = await saveMessage(db, { conversationId, userId: user.id, role: 'assistant', content: answer });
   ctx.extra.answer_length = answer.length;
   return {
