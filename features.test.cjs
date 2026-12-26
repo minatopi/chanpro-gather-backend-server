@@ -58,3 +58,14 @@ test('cron loads settings and publishes a due post through the atomic RPC',async
  await mod.exports.runScheduled(db,d1);
  assert.deepEqual(calls,['settings','reserve',['chanpro_create_post_atomic','scheduled'],'moderate']);
 });
+test('scheduled list only returns the current owner in due order',async()=>{
+ const db=database();
+ assert.deepEqual((await f.listScheduled(db,1)).posts,[]);
+ for(const [owner,ms] of [[1,80000],[2,40000],[1,20000]])
+  await f.schedule(db,owner,{scheduledAt:Date.now()+ms,content:String(ms)});
+ assert.deepEqual((await f.listScheduled(db,1)).posts.map(p=>p.content),['20000','80000']);
+});
+test('explicit coding requests bypass image classification',async()=>{
+ const {routeAiTurn}=require('./ai-routing.cjs');
+ assert.equal(await routeAiTurn('Write Python code to draw a logo',true,true),'chat');
+});

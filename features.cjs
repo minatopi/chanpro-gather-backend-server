@@ -10,6 +10,11 @@ async function schedule(d1, owner, payload) {
   if (!meta.changes) invalid("予約は20件までです");
   return {ok:true, scheduledAt:due,id};
 }
+async function listScheduled(d1,owner){
+  if(!await d1.prepare("SELECT name FROM sqlite_master WHERE name='scheduled_posts'").first()) return {posts:[]};
+  const {results}=await d1.prepare("SELECT id,due,state,substr(json_extract(payload,'$.content'),1,500) AS content,json_extract(payload,'$.poll.question') AS question,json_extract(payload,'$.is_limited') AS limited FROM scheduled_posts WHERE owner=? ORDER BY due,id").bind(String(owner)).all();
+  return {posts:results};
+}
 async function run(d1,publish) {
   if (!await d1.prepare("SELECT name FROM sqlite_master WHERE name='scheduled_posts'").first()) return;
   const {results} = await d1.prepare("SELECT id FROM (SELECT id,due,row_number() OVER (PARTITION BY owner ORDER BY due,id) AS seq FROM scheduled_posts WHERE state='waiting' AND due<=?) WHERE seq=1 ORDER BY due LIMIT 10").bind(Date.now()).all();
@@ -74,4 +79,4 @@ async function cleanup(db){
       await db.prepare('DELETE FROM '+name+' WHERE expires<=?').bind(Date.now()).run();
   }
 }
-module.exports={schedule,run,signal,cleanup};
+module.exports={listScheduled,schedule,run,signal,cleanup};

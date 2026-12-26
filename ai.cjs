@@ -523,7 +523,7 @@ async function callOpenAIImage(cache, prompt, user, signal, imageUrls) {
   }
   const base64 = data?.data?.[0]?.b64_json;
   if (typeof base64 !== 'string' || !base64) throw Object.assign(new Error('画像生成結果を取得できませんでした'), { status: 502 });
-  return uploadToImgBB(cache, base64, signal, 8 * 1024 * 1024);
+  return { ...await uploadToImgBB(cache, base64, signal, 8 * 1024 * 1024), base64 };
 }
 
 async function handleImage(db, user, body, ctx) {
@@ -548,7 +548,7 @@ async function handleImage(db, user, body, ctx) {
     content: `画像を生成し、ImgBBに保存しました。\n内容: ${prompt}`,
     imageUrl
   });
-  return { ok: true, conversationId, conversation: conversationSummary, userMessage: ctx.savedInput.message, message: { ...saved, id: String(saved.id) } };
+  return { ok: true, conversationId, conversation: conversationSummary, userMessage: ctx.savedInput.message, imageBase64: generated.base64, message: { ...saved, id: String(saved.id) } };
 }
 
 /* ================= Axiom ログ(管理サイトの「AI利用」「画像」で表示) ================= */
