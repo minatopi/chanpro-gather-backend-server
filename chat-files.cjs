@@ -34,8 +34,8 @@ async function setup(db){
 async function upload(db,api,request,owner,room){
   const file=await readFile(request);
   await setup(db);
-  const {data,error}=await api.uploadFiles(file,{acl:'private',contentDisposition:'attachment'});
-  if(error||!data?.key)fail('ファイル保存に失敗しました。UploadThingの非公開設定を確認してください。',502);
+  const {data,error}=await api.uploadFiles(file,{acl:'public-read',contentDisposition:'attachment'});
+  if(error||!data?.key)fail('ファイル保存に失敗しました。UploadThingの公開設定を確認してください。',502);
   const id=crypto.randomUUID(),expires=nextMonth(Date.now());
   try{
     await db.prepare('INSERT INTO chat_files VALUES(?,?,?,?,?,?,?)').bind(id,data.key,String(owner),room,file.name,file.size,expires).run();

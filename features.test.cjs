@@ -74,11 +74,11 @@ test('chat files use calendar months including short months',()=>{
  for(const [from,to] of [['2028-01-31','2028-02-29'],['2026-12-27','2027-01-27'],['2026-03-31','2026-04-30']])
   assert.equal(files.nextMonth(Date.parse(from)),Date.parse(to));
 });
-test('private files require their room and expire before cleanup',async()=>{
+test('public uploads retain room and expiry checks in the chat API',async()=>{
  const db=database(),deleted=[];
  const api={
   uploadFiles:async(file,opts)=>{
-   assert.equal(opts.acl,'private');
+   assert.equal(opts.acl,'public-read');
    assert.equal(file.name,'demo.mp4');
    return {data:{key:'key1'}};
   },
