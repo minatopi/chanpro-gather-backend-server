@@ -4,7 +4,7 @@ const test=require('node:test');
 const f=require('./features.cjs');
 function database(){
  const db=new DatabaseSync(':memory:');
- return {prepare(sql){
+ return {batch:async items=>items.map(stmt=>stmt.run()),prepare(sql){
    const stmt=db.prepare(sql);
    let args=[];
    return {bind(...v){args=v;return this},first:()=>stmt.get(...args),all:()=>({results:stmt.all(...args)}),run:()=>({meta:stmt.run(...args)})};
@@ -113,4 +113,26 @@ test('message deletion checks attachment owner and room, with retry on storage f
  assert.equal(db.prepare('SELECT expires FROM chat_files').first().expires,0);
  await files.cleanup(db,()=>api);
  assert.equal(db.prepare('SELECT count(*) AS n FROM chat_files').first().n,0);
+});
+const removal=require('./image-removal.cjs');
+test('ImgBB cleanup preserves shared URLs, retries failures, clears confirmed uploads',async()=>{
+ const cache=database(),url='https://i.ibb.co/a/test.jpg';
+ cache.prepare(require('node:fs').readFileSync(__dirname+'/migrations/0005_image_uploads.sql','utf8')).run();
+ cache.prepare("INSERT INTO image_uploads VALUES('hash','lease',0,?,?,?)").bind(url,url,'https://ibb.co/id/secret').run();
+ let shared=true,requests=0;
+ const db={from:()=>({select(){return this},like(){return this},eq(){return this},limit(){return {data:[]}},delete(){return this},in(){return {}}})};
+ const opts={query:async()=>[shared?[{id:1}]:[]],request:async(endpoint,init)=>{
+  assert.equal(endpoint,'https://ibb.co/json');
+  assert.equal(init.body.get('deleting[id]'),'id');
+  requests++;
+  return Response.json(requests===1?{error:true}:{success:{message:'deleted'},status_code:200});
+ }};
+ const run=async()=>{await removal.queue(cache,[url,url]);await removal.cleanup(cache,db,{},opts)};
+ await run();assert.equal(requests,0);
+ shared=false;await run();assert.equal(requests,1);
+ assert.ok(cache.prepare('SELECT hash FROM image_uploads').first());
+ await run();assert.equal(requests,2);
+ assert.equal(cache.prepare('SELECT hash FROM image_uploads').first(),undefined);
+ assert.equal(cache.prepare('SELECT hash FROM image_removals').first(),undefined);
+ await assert.rejects(removal.removeRemote('https://example.com/id/hash',opts.request));
 });

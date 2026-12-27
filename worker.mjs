@@ -1,4 +1,5 @@
 import { UTApi } from 'uploadthing/server';
+import imageRemoval from './image-removal.cjs';
 import chatFiles from './chat-files.cjs';
 function fileApi(env){
   if(!env.UPLOADTHING_TOKEN)throw Object.assign(new Error('UPLOADTHING_TOKEN is not configured'),{status:503});
@@ -58,6 +59,7 @@ export default {
       ctx.waitUntil(aiSettings.backupPrompts(env.READ_CACHE, env));
       const db = serviceDb(env);
       ctx.waitUntil(submissionJobs.retryJobs(db));
+      ctx.waitUntil(imageRemoval.cleanup(env.READ_CACHE,db,env));
       ctx.waitUntil(secure.runScheduled(db,env.READ_CACHE));
       ctx.waitUntil(features.cleanup(env.READ_CACHE));
       ctx.waitUntil(chatFiles.cleanup(env.READ_CACHE,()=>fileApi(env)));

@@ -527,7 +527,7 @@ case"reply-delete":{
  if (!deleted) throw fail("\u8fd4\u4fe1\u3092\u524a\u9664\u3067\u304d\u307e\u305b\u3093\u3067\u3057\u305f", 409);
  return json(res, 200, { ok: true, postId: reply.post_id });
 }
-case"post-delete":{const postId=requireId(payload.postId,"投稿IDがありません"),{data:post,error:readError}=await db.from("posts").select("id,user_id,content").eq("id",postId).maybeSingle();if(readError)throw readError;if(!post)throw fail("投稿が見つかりません",404);if(post.user_id!==user.id&&!admin)throw fail("削除権限がありません",403);const{error:error}=await db.from("posts").delete().eq("id",post.id);if(error)throw error;await countHashtags(db,post.content,-1);return json(res,200,{ok:!0})}
+case"post-delete":{const postId=requireId(payload.postId,"投稿IDがありません"),{data:post,error:readError}=await db.from("posts").select("id,user_id,content,image_url").eq("id",postId).maybeSingle();if(readError)throw readError;if(!post)throw fail("投稿が見つかりません",404);if(post.user_id!==user.id&&!admin)throw fail("削除権限がありません",403);const{error:error}=await db.from("posts").delete().eq("id",post.id);if(error)throw error;await require("./image-removal.cjs").queue(req.readCache,[post.image_url]);await countHashtags(db,post.content,-1);return json(res,200,{ok:!0})}
 case"post-view":{const postId=requireId(payload.postId,"投稿IDがありません"),{data:data,error:error}=await db.rpc("chanpro_increment_post_view",{p_post_id:postId,p_user_id:user.id});if(error)throw error;if(!data)throw fail("投稿が見つかりません",404);return json(res,200,{ok:!0,views:Number(data.views||0)})}
 case"post-pin":{const postId=requireId(payload.postId,"投稿IDがありません"),{data:post,error:error}=await db.from("posts").select("id,user_id").eq("id",postId).maybeSingle();if(error)throw error;if(!post)throw fail("投稿が見つかりません",404);if(post.user_id!==user.id&&!admin)throw fail("権限がありません",403);if(payload.pinned){const{error:clearError}=await db.from("posts").update({is_pinned:!1}).eq("user_id",post.user_id).eq("is_pinned",!0);if(clearError)throw clearError}const{error:updateError}=await db.from("posts").update({is_pinned:!!payload.pinned}).eq("id",post.id);if(updateError)throw updateError;return json(res,200,{ok:!0,pinned:!!payload.pinned})}
 case"post-like-toggle":{const post=await loadAccessiblePost(db,payload.postId,user,admin,"この限定投稿にはいいねできません"),{data:existing,error:findError}=await db.from("likes").select("id").eq("post_id",post.id).eq("user_id",user.id).maybeSingle();if(findError)throw findError;let liked;if(existing){const{error:error}=await db.from("likes").delete().eq("id",existing.id).eq("user_id",user.id);if(error)throw error;liked=!1}else{const{error:error}=await db.from("likes").insert({post_id:post.id,user_id:user.id});if(error&&"23505"!==error.code)throw error;liked=!0}const[countResult]=await Promise.all([db.from("likes").select("id",{count:"exact",head:!0}).eq("post_id",post.id),liked?addNotifications(db,[{user_id:post.user_id,actor_id:user.id,type:"like",post_id:post.id}],{dedupe:!0}):Promise.resolve()]),{count:count,error:countError}=countResult;if(countError)throw countError;return json(res,200,{ok:!0,liked:liked,count:Number(count||0)})}
@@ -660,6 +660,13 @@ const moderationId=sticker&&row?.message===sticker.id?null:await enqueue(db,ctx,
 case"chat-history-delete":{const rawMsgId=String(payload.msgId||""),roomName=validateChatRoomName(payload.roomName);let q=db.from("room_chat_history").delete().eq("room_name",roomName);if(/^db-\d+$/.test(rawMsgId))q=q.eq("id",Number(rawMsgId.slice(3)));else q=q.eq("msg_id",requireId(rawMsgId,"メッセージIDが不正です"));admin||(q=q.in("user_id",["id-"+user.id,String(user.id)]));const{data:deleted,error:error}=await q.select("id,msg_id,room_name,message,user_id");
 if(error)throw error;
 for(const row of deleted||[]){
+ const url=String(row.message||"").trim().split(/\s+/).pop();
+ if(/^https:\/\/i\.ibb\.co\//i.test(url)){
+  const owner=String(row.user_id).replace(/^id-/,"");
+  const {data:assets,error}=await db.from("chat_image_assets").select("image_url").eq("user_id",owner).eq("image_url",url).limit(1);
+  if(error)throw error;
+  if(assets.length)await require("./image-removal.cjs").queue(req.readCache,[url]);
+ }
  try{await require("./chat-files.cjs").removeAttachment(req.readCache,req.fileApi,row)}
  catch(e){console.warn("Chat file deletion failed",e?.name)}
 }

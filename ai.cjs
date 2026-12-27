@@ -398,11 +398,14 @@ async function handleDeleteConversation(db, user, body) {
       'SELECT id FROM ai_conversations WHERE id = ? AND user_id = ? FOR UPDATE', [id, user.id]
     );
     if (!rows.length) throw Object.assign(new Error('\u4f1a\u8a71\u304c\u898b\u3064\u304b\u308a\u307e\u305b\u3093'), { status: 404 });
+    const [images]=await connection.execute('SELECT image_url,image_urls FROM ai_messages WHERE conversation_id = ? AND user_id = ?', [id,user.id]);
+    const urls=[...new Set(images.flatMap(row=>[row.image_url,...readImageUrls(row)]).filter(Boolean))];
+    await require('./image-removal.cjs').queue(db.settings,urls);
     await connection.execute('DELETE FROM ai_messages WHERE conversation_id = ? AND user_id = ?', [id, user.id]);
     await connection.execute('DELETE FROM ai_conversations WHERE id = ? AND user_id = ?', [id, user.id]);
     await connection.commit();
     await db.invalidateList(user.id);
-    return { ok: true, deleted: true, conversationId: id };
+    return { ok: true, deleted: true, conversationId: id, imageUrls: urls };
   } catch (error) {
     await connection.rollback().catch(() => {});
     throw error;
@@ -581,7 +584,7 @@ function buildAiLog({ ctx, status, startedAt, error, req }) {
   const image = ctx.images.find(item => item.delete_url || item.kind === 'generated' || ctx.action === 'upload');
   if (image) Object.assign(event, {
     type: error ? 'ai_api' : 'ai_image_upload', kind: image.kind, via: image.via,
-    url: image.url, delete_url: image.delete_url || undefined, size_bytes: image.size_bytes || undefined
+    size_bytes: image.size_bytes || undefined
   });
 
   const blockedType = error?.event || (error?.feature ? 'feature_blocked' : error?.maintenance ? 'server_blocked' : null);
