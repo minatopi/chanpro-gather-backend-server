@@ -69,3 +69,33 @@ test('explicit coding requests bypass image classification',async()=>{
  const {routeAiTurn}=require('./ai-routing.cjs');
  assert.equal(await routeAiTurn('Write Python code to draw a logo',true,true),'chat');
 });
+const files=require('./chat-files.cjs');
+test('chat files use calendar months including short months',()=>{
+ for(const [from,to] of [['2028-01-31','2028-02-29'],['2026-12-27','2027-01-27'],['2026-03-31','2026-04-30']])
+  assert.equal(files.nextMonth(Date.parse(from)),Date.parse(to));
+});
+test('private files require their room and expire before cleanup',async()=>{
+ const db=database(),deleted=[];
+ const api={
+  uploadFiles:async(file,opts)=>{
+   assert.equal(opts.acl,'private');
+   assert.equal(file.name,'demo.mp4');
+   return {data:{key:'key1'}};
+  },
+  generateSignedURL:async(key,{expiresIn})=>{assert.equal(expiresIn,300);return {ufsUrl:'signed'}},
+  deleteFiles:async keys=>{deleted.push(...keys);return {success:true}}
+ };
+ const req=(name,type)=>new Request('https://example.org/api/chat-file?name='+name,{method:'POST',headers:{'Content-Type':type},body:'test'});
+ await assert.rejects(files.readFile(req('a.png','application/octet-stream')));
+ await assert.rejects(files.readFile(req('a','image/jpeg')));
+ const item=await files.upload(db,api,req('demo.mp4','video/mp4'),'user','room');
+ assert.equal((await files.open(db,api,item.id,'room')).url,'signed');
+ await assert.rejects(files.open(db,api,item.id,'elsewhere'));
+ await files.cleanup(db,()=>api);
+ assert.deepEqual(deleted,[]);
+ db.prepare('UPDATE chat_files SET expires=0').run();
+ await assert.rejects(files.open(db,api,item.id,'room'));
+ await files.cleanup(db,()=>api);
+ assert.deepEqual(deleted,['key1']);
+ assert.equal(db.prepare('SELECT count(*) AS n FROM chat_files').first().n,0);
+});

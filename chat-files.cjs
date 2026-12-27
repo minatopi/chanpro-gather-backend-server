@@ -1,0 +1,61 @@
+﻿const LIMIT = 32 * 1024 * 1024;
+const fail = (message,status=400)=>{throw Object.assign(new Error(message),{status})};
+function nextMonth(now) {
+  const date=new Date(now),day=date.getUTCDate();
+  date.setUTCMonth(date.getUTCMonth()+1,1);
+  const last=new Date(date);
+  last.setUTCMonth(last.getUTCMonth()+1,0);
+  date.setUTCDate(Math.min(day,last.getUTCDate()));
+  return date.getTime();
+}
+async function readFile(request) {
+  if(!request?.body)fail('ファイルがありません');
+  const name=(new URL(request.url).searchParams.get('name')||'file').replace(/[\\/\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g,'_').trim();
+  if(!name||name.length>180)fail('ファイル名を180文字以内にしてください');
+  const type=(request.headers.get('content-type')||'application/octet-stream').split(';')[0].toLowerCase();
+  if(type.startsWith('image/')||/\.(png|jpe?g|jfif|gif|webp|svgz?|bmp|tiff?|heic|heif|avif|ico|apng|jxl)$/i.test(name))fail('画像は画像ボタンから送信してください');
+  if(Number(request.headers.get('content-length'))>LIMIT)fail('上限は32MBです',413);
+  const parts=[];let size=0;
+  const reader=request.body.getReader();
+  for(;;){
+    const {done,value}=await reader.read();
+    if(done)break;
+    size+=value.length;
+    if(size>LIMIT){await reader.cancel();fail('上限は32MBです',413)}
+    parts.push(value);
+  }
+  if(!size)fail('空のファイルは送信できません');
+  return new File(parts,name,{type});
+}
+async function setup(db){
+  await db.prepare('CREATE TABLE IF NOT EXISTS chat_files(id TEXT PRIMARY KEY, file_key TEXT UNIQUE, owner TEXT, room TEXT, name TEXT, size INTEGER, expires INTEGER)').run();
+  await db.prepare('CREATE INDEX IF NOT EXISTS chat_files_expiry ON chat_files(expires)').run();
+}
+async function upload(db,api,request,owner,room){
+  const file=await readFile(request);
+  await setup(db);
+  const {data,error}=await api.uploadFiles(file,{acl:'private',contentDisposition:'attachment'});
+  if(error||!data?.key)fail('ファイル保存に失敗しました。UploadThingの非公開設定を確認してください。',502);
+  const id=crypto.randomUUID(),expires=nextMonth(Date.now());
+  try{
+    await db.prepare('INSERT INTO chat_files VALUES(?,?,?,?,?,?,?)').bind(id,data.key,String(owner),room,file.name,file.size,expires).run();
+  }catch(e){await api.deleteFiles(data.key);throw e}
+  return {id,name:file.name,size:file.size,expires};
+}
+async function open(db,api,id,room){
+  if(!/^[a-f0-9-]{36}$/.test(id))fail('添付ファイルが無効です');
+  const file=await db.prepare('SELECT * FROM chat_files WHERE id=? AND room=?').bind(id,room).first();
+  const ttl=Math.floor(((file?.expires||0)-Date.now())/1000);
+  if(ttl<1)fail('有効期限が切れたか、ファイルがありません',410);
+  const {ufsUrl}=await api.generateSignedURL(file.file_key,{expiresIn:Math.min(300,ttl)});
+  return {url:ufsUrl,name:file.name,size:file.size,expires:file.expires};
+}
+async function cleanup(db,createApi){
+  if(!await db.prepare("SELECT name FROM sqlite_master WHERE name='chat_files'").first())return;
+  const {results}=await db.prepare('SELECT file_key FROM chat_files WHERE expires<=? ORDER BY expires LIMIT 50').bind(Date.now()).all();
+  if(!results.length)return;
+  const keys=results.map(row=>row.file_key);
+  const {success}=await createApi().deleteFiles(keys);
+  if(success)await db.prepare('DELETE FROM chat_files WHERE file_key IN ('+keys.map(()=>'?').join(',')+')').bind(...keys).run();
+}
+module.exports={upload,open,cleanup,nextMonth,readFile};

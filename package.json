@@ -10,7 +10,8 @@
     "@supabase/supabase-js": "^2.90.0",
     "@tidbcloud/serverless": "^0.3.0",
     "gifuct-js": "^2.1.2",
-    "pngjs": "^7.0.0"
+    "pngjs": "^7.0.0",
+    "uploadthing": "^7.7.4"
   },
   "devDependencies": {
     "wrangler": "^4.50.0"

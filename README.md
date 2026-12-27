@@ -96,3 +96,7 @@ The endpoint also reads the shared Supabase `app_settings` flags and returns an 
 `/api/status` defaults to seven days and accepts `?hours=24`. Latency is calculated from the requests present in the existing logs. The chart shows the proportion of successful responses among observed successful responses and HTTP 5xx errors. Periods without observations have no value. Maintenance and investigation appear when matching events are present in Axiom. Historical D1 telemetry is not imported.
 
 For an existing deployment, deploy the Axiom-backed Worker before applying `0007_drop_d1_status_logs.sql`. This migration permanently deletes the six legacy D1 status tables and their contents.
+
+## Chat file attachments
+
+Set the Worker secret with `npx wrangler secret put UPLOADTHING_TOKEN` and allow private ACLs in the UploadThing application. Never put the token in the page or wrangler.jsonc. The chat uses the original image uploader for images. Other files are limited to 32 MiB and sent through the authenticated Worker. The Worker creates the D1 chat_files table on the first upload. A file expires at the same UTC time one calendar month later, clamped to the last day of the month. The minute cron deletes expired private files in batches of 50. Keep this cron enabled and the secret configured. Existing messages retain attachment names after expiry.

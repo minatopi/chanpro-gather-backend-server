@@ -1,3 +1,9 @@
+import { UTApi } from 'uploadthing/server';
+import chatFiles from './chat-files.cjs';
+function fileApi(env){
+  if(!env.UPLOADTHING_TOKEN)throw Object.assign(new Error('UPLOADTHING_TOKEN is not configured'),{status:503});
+  return new UTApi({token:env.UPLOADTHING_TOKEN});
+}
 import features from './features.cjs';
 import secure from './secure.cjs';
 import ai from './ai.cjs';
@@ -54,6 +60,7 @@ export default {
       ctx.waitUntil(submissionJobs.retryJobs(db));
       ctx.waitUntil(secure.runScheduled(db,env.READ_CACHE));
       ctx.waitUntil(features.cleanup(env.READ_CACHE));
+      ctx.waitUntil(chatFiles.cleanup(env.READ_CACHE,()=>fileApi(env)));
     } else {
       ctx.waitUntil(env.READ_CACHE.prepare('DELETE FROM read_cache WHERE expires_at <= ?')
         .bind(Date.now()).run());
@@ -89,7 +96,8 @@ export default {
         return Response.json({ error: 'Service unavailable' }, { status: 503, headers });
       }
     }
-    const route = routes.get(pathname);
+    const fileUpload = pathname === '/api/chat-file';
+    const route = routes.get(fileUpload ? '/api/secure' : pathname);
     if (!route) return new Response('Not found', { status: 404 });
 
     const headers = new Headers({
@@ -118,11 +126,11 @@ export default {
         }
         adminUser = { id: env.ADMIN_AI_USER_ID, username: 'Admin AI', role: 'admin' };
       }
-      const raw = request.method === 'POST' ? await readBody(request, route.limit) : '';
+      const raw = !fileUpload && request.method === 'POST' ? await readBody(request, route.limit) : '';
       if (raw === null) return reject('Request body too large', 413);
       let body;
       try {
-        body = raw ? JSON.parse(raw) : {};
+        body = fileUpload ? {action:'chat-file-upload',payload:{roomName:new URL(request.url).searchParams.get('room')}} : raw ? JSON.parse(raw) : {};
       } catch {
         return reject('Invalid JSON', 400);
       }
@@ -136,6 +144,8 @@ export default {
         cf: request.cf,
         readCache: env.READ_CACHE,
         tidbEnv: env,
+        fileRequest: fileUpload ? request : null,
+        fileApi: ()=>fileApi(env),
         waitUntil: promise => ctx.waitUntil(promise)
       }, res, adminUser);
       return new Response(output, { status: res.statusCode, headers });
