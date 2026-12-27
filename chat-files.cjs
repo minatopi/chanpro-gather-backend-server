@@ -50,6 +50,18 @@ async function open(db,api,id,room){
   const {ufsUrl}=await api.generateSignedURL(file.file_key,{expiresIn:Math.min(300,ttl)});
   return {url:ufsUrl,name:file.name,size:file.size,expires:file.expires};
 }
+async function removeAttachment(db,createApi,row){
+  const match=/\[file:([a-f0-9-]{36}):\d{13}:\d{1,9}:[^\]\s]{1,1700}\]$/.exec(row.message);
+  if(!match)return;
+  const owner=String(row.user_id).replace(/^id-/,'');
+  // Only trust the author and room returned by the authorized DELETE.
+  const file=await db.prepare('UPDATE chat_files SET expires=0 WHERE id=? AND owner=? AND room=? RETURNING file_key')
+    .bind(match[1],owner,row.room_name).first();
+  if(!file)return;
+  // The minute cron retries if UploadThing is unavailable.
+  const {success}=await createApi().deleteFiles(file.file_key);
+  if(success)await db.prepare('DELETE FROM chat_files WHERE file_key=? AND expires=0').bind(file.file_key).run();
+}
 async function cleanup(db,createApi){
   if(!await db.prepare("SELECT name FROM sqlite_master WHERE name='chat_files'").first())return;
   const {results}=await db.prepare('SELECT file_key FROM chat_files WHERE expires<=? ORDER BY expires LIMIT 50').bind(Date.now()).all();
@@ -58,4 +70,4 @@ async function cleanup(db,createApi){
   const {success}=await createApi().deleteFiles(keys);
   if(success)await db.prepare('DELETE FROM chat_files WHERE file_key IN ('+keys.map(()=>'?').join(',')+')').bind(...keys).run();
 }
-module.exports={upload,open,cleanup,nextMonth,readFile};
+module.exports={removeAttachment,upload,open,cleanup,nextMonth,readFile};

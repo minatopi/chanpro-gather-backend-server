@@ -99,3 +99,18 @@ test('public uploads retain room and expiry checks in the chat API',async()=>{
  assert.deepEqual(deleted,['key1']);
  assert.equal(db.prepare('SELECT count(*) AS n FROM chat_files').first().n,0);
 });
+test('message deletion checks attachment owner and room, with retry on storage failure',async()=>{
+ const db=database(),keys=[];
+ const api={uploadFiles:async()=>({data:{key:'video'}}),deleteFiles:async key=>{keys.push(key);return {success:true}}};
+ const upload=()=>files.upload(db,api,new Request('https://example.org/?name=a.mp4',{method:'POST',body:'abc'}),'5','room');
+ const row=f=>({user_id:'id-5',room_name:'room',message:'caption\n[file:'+f.id+':'+f.expires+':3:a.mp4]'});
+ const item=row(await upload());
+ for(const other of [{user_id:'id-4'},{room_name:'other'},{message:'text'}])await files.removeAttachment(db,()=>api,{...item,...other});
+ assert.deepEqual(keys,[]);
+ await files.removeAttachment(db,()=>api,item);
+ assert.deepEqual(keys,['video']);
+ await assert.rejects(files.removeAttachment(db,()=>{throw Error('offline')},row(await upload())));
+ assert.equal(db.prepare('SELECT expires FROM chat_files').first().expires,0);
+ await files.cleanup(db,()=>api);
+ assert.equal(db.prepare('SELECT count(*) AS n FROM chat_files').first().n,0);
+});
