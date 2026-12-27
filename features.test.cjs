@@ -136,3 +136,13 @@ test('ImgBB cleanup preserves shared URLs, retries failures, clears confirmed up
  assert.equal(cache.prepare('SELECT hash FROM image_removals').first(),undefined);
  await assert.rejects(removal.removeRemote('https://example.com/id/hash',opts.request));
 });
+test('video posters can be read separately and disappear with the attachment',async()=>{
+ const db=database(),jpeg='data:image/jpeg;base64,/9j/AA==';
+ const api={uploadFiles:async()=>({data:{key:'clip'}}),deleteFiles:async()=>({success:true})};
+ const req=new Request('https://example.org/?name=clip.mp4',{method:'POST',headers:{'X-Chat-Poster':jpeg},body:'abc'});
+ const item=await files.upload(db,api,req,'5','room');
+ assert.equal((await files.thumbnail(db,item.id,'room')).jpeg,jpeg);
+ assert.equal((await files.thumbnail(db,item.id,'other')).jpeg,null);
+ await files.removeAttachment(db,()=>api,{user_id:'id-5',room_name:'room',message:'[file:'+item.id+':'+item.expires+':3:clip.mp4]'});
+ assert.equal(db.prepare('SELECT count(*) AS n FROM chat_posters').first().n,0);
+});

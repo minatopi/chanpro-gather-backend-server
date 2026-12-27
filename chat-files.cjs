@@ -34,13 +34,25 @@ async function setup(db){
 async function upload(db,api,request,owner,room){
   const file=await readFile(request);
   await setup(db);
+  const poster=request.headers.get('X-Chat-Poster');
+  if(poster){
+    if(poster.length>32000||!/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+=*$/.test(poster))fail('Invalid thumbnail');
+    await db.prepare('CREATE TABLE IF NOT EXISTS chat_posters(id TEXT PRIMARY KEY REFERENCES chat_files(id) ON DELETE CASCADE, jpeg TEXT NOT NULL)').run();
+  }
   const {data,error}=await api.uploadFiles(file,{acl:'public-read',contentDisposition:'attachment'});
   if(error||!data?.key)fail('ファイル保存に失敗しました。UploadThingの公開設定を確認してください。',502);
   const id=crypto.randomUUID(),expires=nextMonth(Date.now());
   try{
-    await db.prepare('INSERT INTO chat_files VALUES(?,?,?,?,?,?,?)').bind(id,data.key,String(owner),room,file.name,file.size,expires).run();
+    const insert=db.prepare('INSERT INTO chat_files VALUES(?,?,?,?,?,?,?)').bind(id,data.key,String(owner),room,file.name,file.size,expires);
+    if(poster)await db.batch([insert,db.prepare('INSERT INTO chat_posters VALUES(?,?)').bind(id,poster)]);
+    else await insert.run();
   }catch(e){await api.deleteFiles(data.key);throw e}
   return {id,name:file.name,size:file.size,expires};
+}
+async function thumbnail(db,id,room){
+  if(!await db.prepare("SELECT name FROM sqlite_master WHERE name='chat_posters'").first())return {jpeg:null};
+  const row=await db.prepare('SELECT jpeg FROM chat_posters JOIN chat_files USING(id) WHERE id=? AND room=? AND expires>?').bind(id,room,Date.now()).first();
+  return {jpeg:row?.jpeg||null};
 }
 async function open(db,api,id,room){
   if(!/^[a-f0-9-]{36}$/.test(id))fail('添付ファイルが無効です');
@@ -70,4 +82,4 @@ async function cleanup(db,createApi){
   const {success}=await createApi().deleteFiles(keys);
   if(success)await db.prepare('DELETE FROM chat_files WHERE file_key IN ('+keys.map(()=>'?').join(',')+')').bind(...keys).run();
 }
-module.exports={removeAttachment,upload,open,cleanup,nextMonth,readFile};
+module.exports={thumbnail,removeAttachment,upload,open,cleanup,nextMonth,readFile};
