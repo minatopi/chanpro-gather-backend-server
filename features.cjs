@@ -15,6 +15,20 @@ async function listScheduled(d1,owner){
   const {results}=await d1.prepare("SELECT id,due,state,substr(json_extract(payload,'$.content'),1,500) AS content,json_extract(payload,'$.poll.question') AS question,json_extract(payload,'$.is_limited') AS limited FROM scheduled_posts WHERE owner=? ORDER BY due,id").bind(String(owner)).all();
   return {posts:results};
 }
+async function cancelScheduled(d1,owner,id){
+  if(typeof id!=='string'||!/^[a-f0-9-]{36}$/.test(id))invalid('予約IDが不正です');
+  const row=await d1.prepare("DELETE FROM scheduled_posts WHERE id=? AND owner=? AND state IN ('waiting','failed') RETURNING id").bind(id,String(owner)).first();
+  if(!row)throw Object.assign(new Error('予約が見つからないか、すでに投稿処理が始まっています'),{status:409});
+  return {ok:true};
+}
+async function adminScheduled(d1,offset){
+  if(!await d1.prepare("SELECT name FROM sqlite_master WHERE name='scheduled_posts'").first())return {posts:[],more:false};
+  const {results}=await d1.prepare('SELECT id,owner,due,state,payload FROM scheduled_posts ORDER BY due,id LIMIT 21 OFFSET ?').bind(offset).all();
+  return {more:results.length>20,posts:results.slice(0,20).map(({payload,...row})=>{
+    const {content,image_url,is_limited,quote_post_id,poll}=JSON.parse(payload);
+    return {...row,content,image_url,is_limited,quote_post_id,poll};
+  })};
+}
 async function run(d1,publish) {
   if (!await d1.prepare("SELECT name FROM sqlite_master WHERE name='scheduled_posts'").first()) return;
   const {results} = await d1.prepare("SELECT id FROM (SELECT id,due,row_number() OVER (PARTITION BY owner ORDER BY due,id) AS seq FROM scheduled_posts WHERE state='waiting' AND due<=?) WHERE seq=1 ORDER BY due LIMIT 10").bind(Date.now()).all();
@@ -79,4 +93,4 @@ async function cleanup(db){
       await db.prepare('DELETE FROM '+name+' WHERE expires<=?').bind(Date.now()).run();
   }
 }
-module.exports={listScheduled,schedule,run,signal,cleanup};
+module.exports={adminScheduled,cancelScheduled,listScheduled,schedule,run,signal,cleanup};

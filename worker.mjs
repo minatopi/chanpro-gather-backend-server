@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { UTApi } from 'uploadthing/server';
 import imageRemoval from './image-removal.cjs';
 import chatFiles from './chat-files.cjs';
@@ -13,7 +14,7 @@ import submissionJobs from './submission-jobs.cjs';
 import serviceStatus from './service-status.cjs';
 import readCache from './read-cache.cjs';
 import { createClient } from '@supabase/supabase-js';
-import { createHash, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 
 const adminAiPath = '/api/admin-ai';
 const statusFeatures = [...secure.statusFeatures, ...ai.statusFeatures];
@@ -71,6 +72,17 @@ export default {
 
   async fetch(request, env, ctx) {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/api/admin-scheduled') {
+      const offset=Number(new URL(request.url).searchParams.get('offset'));
+      const time=request.headers.get('X-Schedule-Time');
+      const signature=request.headers.get('X-Schedule-Signature')||'';
+      if(request.method!=='GET'||!env.SUPABASE_SERVICE_ROLE_KEY||!Number.isSafeInteger(offset)||offset<0||
+         !/^\d{13}$/.test(time)||Math.abs(Date.now()-Number(time))>60000||!/^[a-f0-9]{64}$/.test(signature))
+        return new Response(null,{status:403});
+      const expected=createHmac('sha256',env.SUPABASE_SERVICE_ROLE_KEY).update('admin-scheduled:'+offset+':'+time).digest();
+      if(!timingSafeEqual(expected,Buffer.from(signature,'hex')))return new Response(null,{status:403});
+      return Response.json(await features.adminScheduled(env.READ_CACHE,offset),{headers:{'Cache-Control':'no-store'}});
+    }
     if (pathname === '/api/status') {
       const headers = { 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' };
       if (request.method !== 'GET') {

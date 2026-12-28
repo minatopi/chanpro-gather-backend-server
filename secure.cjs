@@ -511,6 +511,7 @@ case"moderation-status":{
  const ids=Array.isArray(payload.ids)?payload.ids.slice(0,30).map(id=>requireId(id,"Invalid moderation receipt")):[];
  return json(res,200,{ok:true,jobs:ids.length?await readStatuses(db,user.id,ids):[]});
 }
+case "scheduled-cancel":return json(res,200,await features.cancelScheduled(req.readCache,user.id,payload.id));
 case "scheduled-list":return json(res,200,await features.listScheduled(req.readCache,user.id));
 case "rtc-signal":return json(res,200,await features.signal(req.readCache,user,payload));
 case "post-create":return json(res,200,await publishPost(db,req,ctx,user,admin,payload,false));

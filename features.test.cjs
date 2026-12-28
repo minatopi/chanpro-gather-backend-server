@@ -146,3 +146,14 @@ test('video posters can be read separately and disappear with the attachment',as
  await files.removeAttachment(db,()=>api,{user_id:'id-5',room_name:'room',message:'[file:'+item.id+':'+item.expires+':3:clip.mp4]'});
  assert.equal(db.prepare('SELECT count(*) AS n FROM chat_posters').first().n,0);
 });
+test('admin sees all schedules but cancellation is restricted to unclaimed own rows',async()=>{
+ const db=database();
+ const first=await f.schedule(db,1,{scheduledAt:Date.now()+50000,content:'A'});
+ const second=await f.schedule(db,2,{scheduledAt:Date.now()+70000,content:'B'});
+ assert.deepEqual((await f.adminScheduled(db,0)).posts.map(p=>p.content),['A','B']);
+ await assert.rejects(f.cancelScheduled(db,2,first.id));
+ await f.cancelScheduled(db,1,first.id);
+ assert.equal((await f.listScheduled(db,1)).posts.length,0);
+ db.prepare("UPDATE scheduled_posts SET state='sending'").run();
+ await assert.rejects(f.cancelScheduled(db,2,second.id));
+});
