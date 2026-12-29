@@ -23,6 +23,7 @@ async function uploadImage({ cache, apiKey, base64, filename, maxBytes, signal }
   if (bytes.length > maxBytes) throw uploadError('画像がアップロード上限を超えています', 413);
   const mime = imageMime(bytes);
   if (!mime) throw uploadError('JPEG、PNG、WebP、GIFの画像を選択してください', 400);
+  await require('./submit-moderation.cjs').moderateUpload(mime,clean);
   const name = filename.replace(/\.[^.]+$/, '') + '.' + mime.split('/')[1];
   const hash = createHash('sha256').update(bytes).digest('hex');
   const lease = randomUUID();

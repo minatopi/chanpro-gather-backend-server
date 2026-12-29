@@ -363,6 +363,11 @@ let stickerCache={at:0,map:null};
 let stickerCatalogInFlight;
 
 async function stickerCatalog(cache) {
+  const extra=await require('./managed-stickers.cjs').list(cache);
+  const legacy=await legacyStickerCatalog(cache);
+  return [...extra,...legacy];
+}
+async function legacyStickerCatalog(cache) {
   if (stickerCache.map && Date.now() - stickerCache.at <= 300000) return [...stickerCache.map.values()];
   stickerCatalogInFlight ||= (async () => {
     const document = await readThrough(cache, 'stickers:catalog:v2', 300000, fetchStickerDocument);

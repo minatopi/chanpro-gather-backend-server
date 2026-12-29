@@ -235,4 +235,10 @@ function moderatedBroadcast(roomName, message) {
   return { payload, signature: sign(null, Buffer.from(payload), getChatKeys().privateKey).toString('base64') };
 }
 
-module.exports = { moderateSubmission, reservePost, moderatedBroadcast, getChatKeys };
+async function moderateUpload(mime,base64){
+  const key=moderationKey();
+  const url='data:'+mime+';base64,'+base64;
+  if(mime==='image/gif')return moderateImages(key,[url]);
+  await classify(key,[{type:'image_url',image_url:{url}}],1);
+}
+module.exports = { moderateUpload, moderateSubmission, reservePost, moderatedBroadcast, getChatKeys };

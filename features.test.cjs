@@ -157,3 +157,29 @@ test('admin sees all schedules but cancellation is restricted to unclaimed own r
  db.prepare("UPDATE scheduled_posts SET state='sending'").run();
  await assert.rejects(f.cancelScheduled(db,2,second.id));
 });
+test('ImgBB requires passing moderation before upload and managed stamps join the catalog',async t=>{
+ const db=database(),originalFetch=global.fetch,key=process.env.OPENAI_API_KEY;
+ t.after(()=>{global.fetch=originalFetch;if(key==null)delete process.env.OPENAI_API_KEY;else process.env.OPENAI_API_KEY=key});
+ process.env.OPENAI_API_KEY='mock';
+ db.prepare(require('node:fs').readFileSync(__dirname+'/migrations/0005_image_uploads.sql','utf8')).run();
+ const calls=[],stickers=require('./managed-stickers.cjs');
+ const body={name:'sample',price:10,imageBase64:'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4//8/AwAI/AL+Av7mAAAAAElFTkSuQmCC'};
+ let result={results:[{flagged:true}]};
+ global.fetch=async(url,options)=>{
+  const host=new URL(url).hostname;calls.push(host);
+  if(host==='api.openai.com'){
+   const input=JSON.parse(options.body).input;
+   assert.equal(input[0].image_url.url,'data:image/png;base64,'+body.imageBase64);
+   return Response.json(result);
+  }
+  return Response.json({success:true,data:{url:'https://i.ibb.co/mock/test.png'}});
+ };
+ await assert.rejects(stickers.add(db,'mock',body),{status:422});
+ result={};await assert.rejects(stickers.add(db,'mock',body),{status:503});
+ assert.deepEqual(calls,['api.openai.com','api.openai.com']);
+ result={results:[{flagged:false}]};
+ const item=await stickers.add(db,'mock',body);
+ assert.deepEqual(calls.slice(-2),['api.openai.com','api.imgbb.com']);
+ assert.equal((await stickers.list(db))[0].id,item.id);
+ await assert.rejects(stickers.add(db,'mock',body),{status:409});
+});

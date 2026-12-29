@@ -6,6 +6,7 @@ function fileApi(env){
   if(!env.UPLOADTHING_TOKEN)throw Object.assign(new Error('UPLOADTHING_TOKEN is not configured'),{status:503});
   return new UTApi({token:env.UPLOADTHING_TOKEN});
 }
+import managedStickers from './managed-stickers.cjs';
 import features from './features.cjs';
 import secure from './secure.cjs';
 import ai from './ai.cjs';
@@ -72,6 +73,21 @@ export default {
 
   async fetch(request, env, ctx) {
     const pathname = new URL(request.url).pathname;
+    if (pathname === '/api/admin-stickers') {
+      const time=request.headers.get('X-Stamp-Time'),signature=request.headers.get('X-Stamp-Signature')||'';
+      if(request.method!=='POST'||!env.SUPABASE_SERVICE_ROLE_KEY||!/^\d{13}$/.test(time)||Math.abs(Date.now()-Number(time))>60000||!/^[a-f0-9]{64}$/.test(signature))
+        return new Response(null,{status:403});
+      const raw=await readBody(request,2*1024*1024);
+      if(!raw)return new Response(null,{status:413});
+      const expected=createHmac('sha256',env.SUPABASE_SERVICE_ROLE_KEY).update('admin-stickers:'+time+':'+raw).digest();
+      if(!timingSafeEqual(expected,Buffer.from(signature,'hex')))return new Response(null,{status:403});
+      try{
+        const sticker=await managedStickers.add(env.READ_CACHE,env.IMGBB_API_KEY,JSON.parse(raw));
+        return Response.json({sticker});
+      }catch(e){
+        return Response.json({error:e.status?e.message:'スタンプを追加できませんでした'},{status:e.status||500});
+      }
+    }
     if (pathname === '/api/admin-scheduled') {
       const offset=Number(new URL(request.url).searchParams.get('offset'));
       const time=request.headers.get('X-Schedule-Time');

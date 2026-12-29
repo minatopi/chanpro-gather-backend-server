@@ -27,7 +27,9 @@ async function referenced(cache,db,query,urls){
     return data.length>0;
   };
   const scheduled=await cache.prepare("SELECT name FROM sqlite_master WHERE name='scheduled_posts'").first();
+  const stickers=await cache.prepare("SELECT name FROM sqlite_master WHERE name='managed_stickers'").first();
   for(const url of urls){
+    if(stickers&&await cache.prepare('SELECT id FROM managed_stickers WHERE url=?').bind(url).first())return true;
     const literal=url.replace(/[\\%_]/g,'\\$&');
     if(scheduled&&await cache.prepare("SELECT id FROM scheduled_posts WHERE instr(payload,?)>0 LIMIT 1").bind(url).first())return true;
     if(await found(db.from('posts').select('id').like('image_url',literal+'%'))||
